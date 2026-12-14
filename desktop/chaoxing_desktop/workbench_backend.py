@@ -1475,7 +1475,7 @@ class WorkbenchBackend(QObject):
             if self.identity() != self.course_identity:
                 raise ValueError('账号或会话已变化，请重新读取课程。')
             targets = [{k: t[k] for k in ('id', 'courseId', 'clazzId', 'pointId')}
-                       for t in self.tasks if t['status'] != 'success'
+                       for t in self.tasks if t['status'] not in ('success', 'blocked')
                        and all(k in t for k in ('courseId', 'clazzId', 'pointId'))]
             if not targets:
                 raise ValueError('当前没有可定位的待核验章节，请先读取并运行课程。')
@@ -1736,7 +1736,10 @@ class WorkbenchBackend(QObject):
             self.outcome = True
             self.mode = '只读核验已结束'
             self._progress_timer.stop()
-            self.notify(event['message'], 'info')
+            message = event['message']
+            if self._task_model.counts['blocked']:
+                message += ' 前章完成后，请重新开始任务以处理后续章节。'
+            self.notify(message, 'info')
             return
         if kind in ('activity_result', 'activity_preview'):
             if event['record']['run_id'] != self.controller.run_id:
@@ -1904,8 +1907,15 @@ class WorkbenchBackend(QObject):
             self.outcome = True
             self.mode = "离线演示 · 示例数据" if event.get("demo") else "任务已结束"
             text = f"{'演示结束' if event.get('demo') else '任务结束'} · 已完成章节 {event['success']}，待完成章节 {event['pending']}，失败章节 {event['failed']}，跳过章节 {event['skipped']}"
+            if event.get('blocked'):
+                text += f"，等待前章完成 {event['blocked']} 章"
             self.append_log(text)
-            self.notify(text + ("。待完成 / 未核验章节请在平台确认。" if event['pending'] else ""), "danger" if event['failed'] else "warning" if event['pending'] or event['skipped'] else "success")
+            if event.get('blocked'):
+                text += "。请处理前章后重新开始任务。"
+            elif event['pending']:
+                text += "。待完成 / 未核验章节请在平台确认。"
+            needs_attention = event['pending'] or event['skipped'] or event.get('blocked')
+            self.notify(text, "danger" if event['failed'] else "warning" if needs_attention else "success")
         elif kind in ("error", "cancelled"):
             self._recovery = None
             self.outcome = True
@@ -1936,7 +1946,7 @@ class WorkbenchBackend(QObject):
         self.clear_input()
         if self.operation != 'verify':
             for task in self.tasks:
-                if task["status"] not in TERMINAL:
+                if task["status"] not in TERMINAL and task["status"] != 'blocked':
                     self._task_model.update_status(task["id"], "stopped")
                     self._attention_model.upsert('章节:' + task['id'], chapter_issue(task))
         self._progress_timer.stop()

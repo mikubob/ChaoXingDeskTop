@@ -24,6 +24,44 @@ DESKTOP = Path(__file__).resolve().parents[1]
 
 
 class WinUIBridgeTests(unittest.TestCase):
+    def test_blocked_chapters_stay_unprocessed_after_worker_exit(self):
+        app = QCoreApplication.instance() or QCoreApplication([])
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, CHAOXING_DESKTOP_DATA=directory):
+            messages = []
+            bridge = Bridge(app, messages.append)
+            try:
+                backend = bridge.backend
+                tasks = [dict(id=str(i), title=f'章节 {i}', course='演示课', courseId='1', clazzId='2',
+                              pointId=str(i)) for i in range(133)]
+                backend.on_event(dict(type='tasks', tasks=tasks))
+                for task, status in zip(tasks, ['success'] * 6 + ['pending'] + ['blocked'] * 126):
+                    backend.on_event(dict(type='task', id=task['id'], status=status))
+                event = dict(type='done', success=6, pending=1, skipped=0, failed=0, blocked=126)
+                self.assertTrue(Controller._valid_event(event))
+                backend.on_event(event)
+                backend.on_finished(0)
+                bridge.flush()
+                data = messages[-1]['data']
+                self.assertEqual(data['tasks'][7]['statusText'], '等待前章完成')
+                self.assertEqual(data['summary']['progress'], 5)
+                self.assertEqual(data['summary']['pending'], 1)
+                self.assertEqual(len(data['attention']), 1)
+                self.assertIn('等待前章完成 126 章', backend.message)
+                backend.account_store.add('fixture')
+                cookie = backend.cookie_path()
+                cookie.parent.mkdir(parents=True, exist_ok=True)
+                cookie.touch()
+                backend.course_identity = backend.identity()
+                with patch.object(backend.controller, 'start') as start:
+                    backend.verifyPending()
+                start.assert_called_once()
+                self.assertEqual([t['id'] for t in start.call_args.args[0]['targets']], ['6'])
+                backend.on_event(dict(type='verification_done', message='只读核验结束。'))
+                self.assertIn('重新开始任务', backend.message)
+            finally:
+                bridge.timer.stop()
+                bridge.dispose()
+
     def test_settings_path_and_close_over_pipe(self):
         with tempfile.TemporaryDirectory() as directory:
             data = Path(directory)

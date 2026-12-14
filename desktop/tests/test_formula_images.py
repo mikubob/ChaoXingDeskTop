@@ -89,18 +89,64 @@ class FormulaImagesTest(unittest.TestCase):
                 records[event['record']['question_id']] = event['record']
         return records
 
-    def test_consent_order_cache_and_platform_form(self):
-        q = formula()
+    def run_quiz(self, questions):
         router = AnswerRouter(self.config, self.channel, ai=self.ai)
-        platform = SimpleNamespace(tiku=router, kwargs={}, desktop_quiz_guard=None,
+        platform = SimpleNamespace(tiku=router, kwargs=self.config['common'], desktop_quiz_guard=None,
+                                   _check_work_result=Mock(return_value={'score': 60}),
                                    _post_work_once=Mock(return_value=response({'status': True})))
         with patch('api.base.SessionManager.get_session', return_value=SimpleNamespace(get=Mock(return_value=response(content=b'fixture')))), \
-                patch('api.base.decode_questions_info', return_value={'questions': [q]}):
+                patch('api.base.decode_questions_info', return_value={'questions': questions}):
             result = Chaoxing.study_work(platform, {'clazzId': 'demo', 'courseId': 'demo'},
                                          {'jobid': 'work-demo', 'enc': ''},
                                          {'knowledgeid': '1', 'ktoken': '', 'cpi': ''})
+        platform._post_work_once.assert_called_once()
+        return result, platform._post_work_once.call_args.args[1], platform._check_work_result
+
+    def test_ai_complete_submits_once_with_redo_disabled(self):
+        self.config['tiku']['submit'] = 'true'
+        result, form, check = self.run_quiz([formula()])
         self.assertIs(result, StudyResult.SUCCESS)
-        form = platform._post_work_once.call_args.args[1]
+        self.assertEqual((form['answer123'], form['pyFlag']), ('B', ''))
+        check.assert_called_once()
+
+    def test_ai_incomplete_only_saves(self):
+        self.config['tiku']['submit'] = 'true'
+        self.set_reply('{"Answer":[]}')
+        result, form, check = self.run_quiz([formula()])
+        self.assertIs(result, StudyResult.PENDING)
+        self.assertEqual((form['answer123'], form['pyFlag']), ('', '1'))
+        check.assert_not_called()
+
+    def test_only_invalid_judgement_is_corrected_before_submission(self):
+        self.config['tiku']['submit'] = 'true'
+        self.config['ai']['retries'] = '2'
+        questions = [dict(id='1', title='选出偶数', type='single', options='A.三\nB.四',
+                          answerField={'answertype1': '0'}),
+                     dict(id='2', title='三是偶数', type='judgement', answerField={'answertype2': '3'})]
+        calls = []
+
+        def reply(*args, **kwargs):
+            prompt = kwargs['json']['messages'][-1]['content'][0]['text']
+            if '选出偶数' in prompt:
+                calls.append('single')
+                answer = '四'
+            else:
+                calls.append('judgement')
+                answer = '无法确定' if calls.count('judgement') == 1 else '错误'
+            content = json.dumps({'Answer': [answer]})
+            return response({'choices': [{'message': {'content': content}}]})
+
+        self.post.side_effect = reply
+        result, form, check = self.run_quiz(questions)
+        self.assertCountEqual(calls, ['single', 'judgement', 'judgement'])
+        self.assertEqual((form['answer1'], form['answer2'], form['pyFlag']), ('B', 'false', ''))
+        self.assertIs(result, StudyResult.SUCCESS)
+        check.assert_called_once()
+
+    def test_consent_order_cache_and_platform_form(self):
+        result, form, check = self.run_quiz([formula()])
+        self.assertIs(result, StudyResult.PENDING)
+        check.assert_not_called()
         self.assertEqual(form['answer123'], 'B')
         self.assertEqual(form['pyFlag'], '1')
         prompt = self.channel.ask.call_args.args[0]

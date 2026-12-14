@@ -185,7 +185,10 @@ class Controller(QObject):
         if kind == "task":
             return isinstance(event.get("id"), str) and isinstance(event.get("status"), str)
         if kind == "done":
-            return all(type(event.get(key)) is int and event[key] >= 0 for key in ("success", "pending", "failed", "skipped"))
+            counts = ("success", "pending", "failed", "skipped")
+            if "blocked" in event:
+                counts += ("blocked",)
+            return all(type(event.get(key)) is int and event[key] >= 0 for key in counts)
         if kind == "input":
             return isinstance(event.get("question", {}), dict) and isinstance(event.get("choices", []), list) and all(
                 isinstance(choice, dict) and isinstance(choice.get("label"), str) and isinstance(choice.get("value"), str)

@@ -1094,11 +1094,12 @@ class Chaoxing:
             # 提交模式  现在与题库绑定,留空直接提交, 1保存但不提交
             if self.tiku.get_submit_params() == "1":
                 questions["pyFlag"] = "1"
+                logger.info("测验自动提交已关闭，本次仅保存。可在「题库与 AI → 答案处理」开启自动提交。")
             elif filled_answers == total_questions and (cover_rate >= self.tiku.COVER_RATE * 100 or getattr(self.tiku, "RANDOM_FALLBACK", False)):
                 questions["pyFlag"] = ""
             else:
                 questions["pyFlag"] = "1"
-                logger.info("仍有未解决题目，已保存可用答案，等待人工处理")
+                logger.info(f"已填写 {filled_answers}/{total_questions} 道题，未达到提交条件，本次仅保存。")
             checkpoint(self)
             # Copy only actual named completion fields; never invent an empty
             # aggregate answer{id} alongside a different observed protocol.
@@ -1160,9 +1161,9 @@ class Chaoxing:
                 # only an explicit 200+status answer settles the intent.
                 return StudyResult.ERROR if not submitting else StudyResult.PENDING
 
-            # 5. 若只是保存未提交，无法判断成绩，保持原有行为
-            if questions["pyFlag"] == "1":
-                return StudyResult.SUCCESS
+            # 暂存成功仍未交卷，不能作为已完成章节跳过。
+            if not submitting:
+                return StudyResult.PENDING
 
             # 6. 提交后检查成绩：若未全部正确，则收集错误反馈并重新作答提交
             result_info = self._check_work_result(_session, _course, _job, _job_info, questions)

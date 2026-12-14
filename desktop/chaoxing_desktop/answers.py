@@ -344,7 +344,7 @@ class AIClient:
             return None
         return "\n".join(answer).strip() or None
 
-    def query(self, question, *, image_consent=False):
+    def query(self, question, *, image_consent=False, normalize=None):
         parts = list(question_content(question))
         has_images = any(image for image, _ in parts)
         if has_images and self.config["vision"] != "true":
@@ -364,6 +364,14 @@ class AIClient:
             for round_idx in range(max_rounds):
                 try:
                     result = self._query_once(question, parts, has_images, numbered_choices, choices)
+                    # 将题型校验纳入原有纠错轮次，避免非空但无法填入表单的答案直接落空。
+                    if result and normalize and not isinstance(result, ChoiceMatch):
+                        result = normalize(result, question)
+                        if not result:
+                            reason = '答案与当前题型或选项不符。'
+                            if question.get('type') == 'judgement':
+                                reason = '判断题请只返回“正确”或“错误”。'
+                            raise AIError('invalid_answer', reason)
                     total_requests += self.last_metrics['requests']
                     total_retries += self.last_metrics['retries'] + round_idx
                     if result is None and round_idx + 1 < max_rounds:
@@ -736,16 +744,19 @@ class AnswerRouter:
                         try:
                             question = questions[i]
                             question.pop('desktop_rejection_reason', None)
-                            if i in image_counts and isinstance(self.ai, AIClient):
-                                result = self.ai.query(question, image_consent=image_consent)
+                            if isinstance(self.ai, AIClient):
+                                result = self.ai.query(question, image_consent=i in image_counts and image_consent,
+                                                       normalize=self.normalize)
                             else:
                                 result = self.ai.query(question)
+                                if not isinstance(result, ChoiceMatch):
+                                    result = self.normalize(result, question)
                             with publish_lock:
                                 if isinstance(result, ChoiceMatch):
                                     local_answer = self.remember_choices(question, result.pairs)
                                     question['desktop_match_mode'], question['desktop_match_score'] = result.mode, result.score
                                 else:
-                                    local_answer = self.normalize(result, question)
+                                    local_answer = result
                                 answers[i] = local_answer
                             reason = 'AI 返回答案，请核对'
                             if not local_answer:
@@ -842,6 +853,10 @@ class AnswerRouter:
             for i, answer in enumerate(answers):
                 if answer is None:
                     publish(i, 'pending', reason=records[i]['reason'] or '待处理')
+            if self.SUBMIT and None in answers:
+                missing = '、'.join(str(i) for i, answer in enumerate(answers, 1) if answer is None)
+                self.channel.send('log', level='WARNING',
+                                  message=f'第 {missing} 题未填，无法自动提交。请在平台补答并提交，或使用「人工补全」重新作答。')
             checkpoint(self)
             return answers
 

@@ -204,8 +204,8 @@ def demo(channel, command):
 
 def run_tasks(channel, tasks, process, config, result_enum, verify=None):
     """有解锁顺序的课程逐章推进，其余章节可并发处理。"""
-    pending = list(tasks)
     statuses = {}
+    pending = list(tasks)
     for attempt in range(5):
         checkpoint(channel)
         retry = []
@@ -214,33 +214,27 @@ def run_tasks(channel, tasks, process, config, result_enum, verify=None):
             groups.setdefault(task.get('serial_course', task['id']), []).append(task)
         ready = deque((group[0], iter(group[1:])) for group in groups.values())
         with ThreadPoolExecutor(max_workers=config["jobs"]) as executor:
-            def execute(task):
-                checkpoint(channel)
-                channel.send("task", id=task["id"], status="running")
-                return process(task)
             futures = {}
-            def fill_slots():
-                while ready and len(futures) < config["jobs"]:
-                    checkpoint(channel)
-                    task, following = ready.popleft()
-                    futures[executor.submit(execute, task)] = (task, following)
-            fill_slots()
-            while futures:
+            while ready or futures:
                 checkpoint(channel)
+                while ready and len(futures) < config["jobs"]:
+                    task, following = ready.popleft()
+                    future = executor.submit(_run_task, channel, task, process, config, result_enum, verify, attempt)
+                    futures[future] = (task, following)
                 completed, _ = wait(futures, timeout=.1, return_when=FIRST_COMPLETED)
-                # Pop completed futures promptly; do not retain every result or
-                # exception traceback until thousands of chapters have finished.
                 for future in completed:
                     task, following = futures.pop(future)
-                    handle_result(future, task, attempt, retry, statuses, channel, config, result_enum)
-                    if verify is not None and statuses[task['id']] in ('processed', 'pending'):
-                        checkpoint(channel)
-                        statuses[task['id']] = verify(task)
-                        channel.send('task', id=task['id'], status=statuses[task['id']])
+                    status = future.result()
+                    if 'serial_course' not in task:
+                        status = _verify_result(channel, task, status, verify)
+                    statuses[task['id']] = status
+                    if status == 'retry':
+                        retry.append(task)
                     next_task = next(following, None)
+                    if next_task and status in ('pending', 'failed', 'skipped'):
+                        next_task = _hold_chapters(channel, task, next_task, following, statuses)
                     if next_task is not None:
                         ready.appendleft((next_task, following))
-                fill_slots()
         if not retry:
             break
         channel.send("log", message=f"等待重试 {len(retry)} 个章节（第 {attempt + 2}/5 轮）。", level="WARNING")
@@ -249,12 +243,66 @@ def run_tasks(channel, tasks, process, config, result_enum, verify=None):
     return statuses
 
 
-def handle_result(future, task, attempt, retry, statuses, channel, config, result_enum):
-    try:
-        result = future.result()
-    except Exception as exc:
-        channel.send("log", message=f"{task['title']}：{type(exc).__name__}: {exc}", level="ERROR")
-        result = result_enum.ERROR
+def _hold_chapters(channel, task, next_task, following, statuses):
+    """前章待处理时停在该章。单纯未开放时仍允许处理后面独立开放的章节。"""
+    pending = statuses[task['id']] == 'pending'
+    blocked = 0
+    while next_task and (pending or next_task.get('point', {}).get('need_unlock')):
+        checkpoint(channel)
+        status = 'success' if next_task.get('point', {}).get('has_finished') else 'blocked'
+        statuses[next_task['id']] = status
+        channel.send('task', id=next_task['id'], status=status)
+        if status == 'blocked':
+            blocked += 1
+        next_task = next(following, None)
+    if blocked:
+        channel.send('log', level='WARNING', message=(
+            f"「{task['title']}」尚未确认完成，后续 {blocked} 章未开始。"
+            "请处理当前章节后重新开始任务。"))
+    return next_task
+
+
+def _run_task(channel, task, process, config, result_enum, verify, attempt):
+    ordered = 'serial_course' in task
+    while True:
+        checkpoint(channel)
+        channel.send("task", id=task["id"], status="running")
+        try:
+            result = process(task)
+        except Exception as exc:
+            channel.send("log", message=f"{task['title']}：{type(exc).__name__}: {exc}", level="ERROR")
+            result = result_enum.ERROR
+        status = _task_status(result, task, attempt, channel, config, result_enum)
+        channel.send('task', id=task['id'], status=status)
+        if not ordered:
+            return status
+        if status != 'retry':
+            break
+        # 逐章解锁时只重试当前章节，不等其他课程跑完，也不消耗下一章的轮次。
+        attempt += 1
+        controlled_wait(channel, config['retry_interval'])
+
+    return _verify_result(channel, task, status, verify)
+
+
+def _verify_result(channel, task, status, verify):
+    if verify is None or status not in ('processed', 'pending'):
+        return status
+    checkpoint(channel)
+    confirmed = verify(task)
+    # 交卷后平台可能延迟更新。仅回读进度，暂存或结果未知时不重跑任务点。
+    if 'serial_course' in task and status == 'processed' and confirmed == 'pending':
+        channel.send('log', level='INFO', message=f"「{task['title']}」正在等待平台同步章节进度。")
+        for delay in (1, 2, 4, 8):
+            controlled_wait(channel, delay)
+            confirmed = verify(task)
+            if confirmed != 'pending':
+                break
+    channel.send('task', id=task['id'], status=confirmed)
+    return confirmed
+
+
+def _task_status(result, task, attempt, channel, config, result_enum):
     if result == result_enum.SUCCESS:
         status = "processed"
     elif getattr(result_enum, 'PENDING', None) is not None and result == result_enum.PENDING:
@@ -272,16 +320,13 @@ def handle_result(future, task, attempt, retry, statuses, channel, config, resul
             status = "skipped"
         elif attempt < 4:
             status = "retry"
-            retry.append(task)
         else:
             status = "skipped"
     elif attempt < 4:
         status = "retry"
-        retry.append(task)
     else:
         status = "failed"
-    statuses[task["id"]] = status
-    channel.send("task", id=task["id"], status=status)
+    return status
 
 
 def real(channel, command):
@@ -508,6 +553,14 @@ def real(channel, command):
         channel.send('course_progress_loading', **progress_identity(course))
         try:
             points = cx.get_course_point(course["courseId"], course["clazzId"], course["cpi"])["points"]
+            if 'serial_course' in task:
+                # 同一课程串行执行，后续章节按最新目录判断是否已解锁。
+                catalog = {str(p['id']): p for p in points}
+                for item in tasks_by_course[task['serial_course']]:
+                    latest = catalog.get(str(item['point']['id']))
+                    if latest is not None:
+                        item['point']['need_unlock'] = latest.get('need_unlock', False)
+                        item['point']['has_finished'] = latest.get('has_finished', False)
             try:
                 send_progress(channel, course, points)
             except ValueError:
@@ -567,10 +620,13 @@ def real(channel, command):
         # would touch confirmed and new chapters outside the stopped scope.
         channel.send("log", message="开始执行章节学习次数追加。", level="INFO")
         for course in selected_courses:
+            if any(statuses[t['id']] == 'blocked' for t in tasks_by_course[course_key(course)]):
+                channel.send('log', level='INFO', message=f"「{course['title']}」有章节等待前章完成，本轮不追加学习次数。")
+                continue
             core.increase_learning_count_for_course(cx, course, common)
     elif common["add_learning_count"]:
         channel.send('log', level='WARNING', message='续跑不执行整课学习次数追加；如需追加请手动新开一轮。')
-    counts = {s: list(statuses.values()).count(s) for s in ("success", "failed", "skipped", "pending")}
+    counts = {s: list(statuses.values()).count(s) for s in ("success", "failed", "skipped", "pending", "blocked")}
     checkpoint(channel)
     if notification_config.get("provider"):
         notification = core.Notification()
