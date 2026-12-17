@@ -777,7 +777,7 @@ def main() -> int:
                     or len(activity_key('probe', 'course', 'class', 'space', 'activity')) != 64
                     or not callable(ActivityAdapter.submit_once)):
                 raise RuntimeError('活动生成、存储或平台适配模块检查失败')
-            channel.send("probe", ocs_ready=True, message="核心、字体资源、题库 v2 参数、图片编码及验证码识别正常",
+            channel.send("probe", ocs_ready=True, tls_ready=True, message="HTTPS、核心、字体资源、题库 v2 参数、图片编码及验证码识别正常",
                          font_entries=len(fonthash_dao.char_map), bank_protocol='v2-text-and-images',
                          matching_ready=True, captcha_ready=True, review_policy_ready=True, discussion_ready=True, activity_ready=True)
         elif command.get('action') == 'check_bank':

@@ -12,6 +12,7 @@ def source_files(desktop: Path):
         "scripts/retired-runtime-0.4.2.txt",
         "scripts/retired-runtime-0.6.5.txt",
         "tests/test_ai_resilience.py",
+        "tests/test_course_scheduling.py",
         "tests/test_decode_choices.py",
         "tests/test_formula_images.py",
         "tests/test_ordered_chapters.py",
