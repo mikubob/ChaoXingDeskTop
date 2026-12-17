@@ -164,6 +164,23 @@ public sealed partial class MainWindow : Window
         Navigate(Navigation, null!);
     }
 
+    private async Task CaptureCourseCheck(string destination, string filename)
+    {
+        // 只截取隔离演示窗口的内容，不包含桌面或其他应用。
+        var image = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
+        await image.RenderAsync(Root);
+        var pixels = await image.GetPixelsAsync();
+        Directory.CreateDirectory(destination);
+        using var file = File.Create(Path.Combine(destination, filename));
+        using var stream = file.AsRandomAccessStream();
+        var encoder = await Windows.Graphics.Imaging.BitmapEncoder.CreateAsync(
+            Windows.Graphics.Imaging.BitmapEncoder.PngEncoderId, stream);
+        encoder.SetPixelData(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
+            Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied, (uint)image.PixelWidth,
+            (uint)image.PixelHeight, 96, 96, System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(pixels));
+        await encoder.FlushAsync();
+    }
+
     private async Task RunReleaseCheck(string destination)
     {
         const int demoCourses = 3;
@@ -190,7 +207,25 @@ public sealed partial class MainWindow : Window
             await WaitFor(() => !Busy && showingMyCourses && courses?.Items.Count == demoCourses);
             await backend.Call("selectVisible", [true]);
             await WaitFor(() => J.I(Summary, "selectedCount") == demoCourses);
+            await backend.Call("setValue", ["common", "course_jobs", "2"]);
+            await backend.Call("setValue", ["common", "jobs", "1"]);
             await backend.Call("startTasks");
+            await WaitFor(() => taskCourses.Items.Count == 4 &&
+                J.A(backend.State["taskCourses"]).Count(c => J.S(c, "status") == "running") == 2);
+            await WaitFor(() => Navigation.SelectedIndex == 4 && resultTabs?.SelectedIndex == 0 &&
+                coursePane.Visibility == Visibility.Visible && taskCourses.ActualWidth > 0 &&
+                taskCourses.ContainerFromIndex(1) is ListViewItem { ActualHeight: > 0 });
+            await Task.Delay(350);
+            await CaptureCourseCheck(destination, "task-courses.png");
+            taskCourses.SelectedIndex = 2;
+            await WaitFor(() => resultLists["tasks"].Items.Count == 3);
+            if (resultLists["tasks"].Items.OfType<RecordRow>().Any(row => J.S(row.Data, "courseId") != "demo-102"))
+                throw new InvalidOperationException("课程筛选混入了其他课程的章节。");
+            double scale = Root.XamlRoot.RasterizationScale;
+            AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(980 * scale), (int)(700 * scale)));
+            await Task.Delay(350);
+            await CaptureCourseCheck(destination, "task-course-selected.png");
+            taskCourses.SelectedIndex = 0;
             await WaitFor(() => !Busy && resultLists["tasks"].Items.Count == demoTasks && J.I(Summary, "progress") == 100);
             var taskRows = resultLists["tasks"].Items.OfType<RecordRow>().ToArray();
             if (!taskRows.Any(row => row.Subtitle.Contains("视频 · 2:00 / 2:00")) ||

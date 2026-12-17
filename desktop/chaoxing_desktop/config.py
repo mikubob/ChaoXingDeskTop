@@ -11,6 +11,8 @@ from pathlib import Path
 from .providers import PROVIDERS
 BANKS = tuple((spec.title, spec.id) for spec in PROVIDERS)
 CONFIG_VERSION = 1
+MAX_COURSES = 8
+MAX_CHAPTERS = 16
 DISCUSSION_LEVELS = (("精简（约 50–100 字）", "concise"), ("中等（约 150–250 字）", "medium"),
                      ("详细（约 350–600 字）", "detailed"), ("固定回复一个字：好", "fixed_good"))
 ACTIVITY_CHOICES = (("AI 作答", "ai"), ("随机选择（本地）", "random"), ("AI 失败后随机", "ai_then_random"))
@@ -58,7 +60,7 @@ def parser() -> configparser.ConfigParser:
 def defaults() -> configparser.ConfigParser:
     config = parser()
     config.read_dict({
-        "common": dict(username="", password="", use_cookies="false", speed="1.0", jobs="4",
+        "common": dict(username="", password="", use_cookies="false", speed="1.0", course_jobs="1", jobs="4",
                        notopen_action="retry", retry_interval="1.0", work_redo_enabled="false",
                        work_max_retries="3", add_learning_count="false", target_count="100",
                        ignore_completion_cache="false"),
@@ -273,7 +275,7 @@ def to_payload(config: configparser.ConfigParser) -> dict:
     c, t = payload["common"], payload["tiku"]
     for key in ("speed", "retry_interval"):
         c[key] = float(c[key])
-    for key in ("jobs", "work_max_retries", "target_count"):
+    for key in ("course_jobs", "jobs", "work_max_retries", "target_count"):
         c[key] = int(c[key])
     for key in BOOLEAN_KEYS['common']:
         c[key] = c[key].lower() == "true"

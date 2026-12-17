@@ -5,7 +5,8 @@ from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt, QTimer, QSortFil
 
 STATUS = {"waiting": "等待", "blocked": "等待前章完成", "running": "处理中", "processed": "验收中", "retry": "等待重试",
           "success": "已完成", "failed": "失败", "skipped": "未开放 / 跳过", "pending": "待完成 / 未核验", "stopped": "已停止"}
-TERMINAL = {"success", "failed", "skipped", "pending", "stopped"}
+PROCESSED = {"success", "failed", "skipped", "pending"}
+TERMINAL = PROCESSED | {"stopped"}
 DATA_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
 
@@ -39,6 +40,45 @@ class TaskModel(QAbstractListModel):
         self.indices = {task["id"]: i for i, task in enumerate(self.rows)}
         self.counts = Counter(task["status"] for task in self.rows)
         self.endResetModel()
+
+    def course_rows(self):
+        """课程进度与本轮进度都排除停止和等待解锁的章节。"""
+        groups = {}
+        for task in self.rows:
+            key = (task.get('courseId', ''), task.get('clazzId', ''))
+            groups.setdefault(key, []).append(task)
+        names = Counter(tasks[0]['course'] for tasks in groups.values())
+        rows = []
+        for (course_id, clazz_id), tasks in groups.items():
+            name = tasks[0]['course']
+            if names[name] > 1:
+                name += f' · 班级 {clazz_id}'
+            counts = Counter(task['status'] for task in tasks)
+            done = sum(counts[s] for s in PROCESSED)
+            active = counts['running'] + counts['processed']
+            if active:
+                status, label = 'running', f'进行中 {active} 章'
+            elif counts['retry']:
+                status, label = 'retry', '等待重试'
+            elif counts['waiting']:
+                status, label = 'waiting', '排队中'
+            elif counts['stopped']:
+                status, label = 'stopped', '已停止'
+            elif counts['failed']:
+                status, label = 'failed', f"失败 {counts['failed']} 章"
+            elif counts['pending']:
+                status, label = 'pending', f"待核验 {counts['pending']} 章"
+            elif counts['blocked']:
+                status, label = 'blocked', '等待前章完成'
+            elif counts['skipped']:
+                status, label = 'skipped', f"跳过 {counts['skipped']} 章"
+            else:
+                status, label = 'success', '已完成'
+            rows.append(dict(courseId=course_id, clazzId=clazz_id, title=name, status=status,
+                             statusText=label, progress=dict(completed=done, total=len(tasks)),
+                             confirmed=counts['success'], pending=counts['pending'] + counts['processed'],
+                             failed=counts['failed']))
+        return rows
 
     def update_status(self, task_id, status):
         row = self.indices.get(task_id)

@@ -77,6 +77,8 @@ class Bridge:
             if name in ("tasks", "questions", "discussions", "activities", "attention", "logs"):
                 model = self.model(name)
                 state[name] = [model.data(model.index(i, 0), 257) for i in range(model.rowCount())]
+                if name == 'tasks':
+                    state['taskCourses'] = model.course_rows()
             elif name == "summary":
                 # The native page reads the diagnostics from the summary map, so mirror the
                 # warning and the AI usage counters there as well as keeping the flat keys.

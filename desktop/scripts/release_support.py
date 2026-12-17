@@ -1,5 +1,6 @@
 """Shared public-distribution boundary for portable and installed releases."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,10 @@ def validate_app_tree(root):
             relative = path.relative_to(root).as_posix()
             lower = name.lower()
             suffix = path.suffix.lower()
+            # 仅放行该运行时随附的公开拒绝列表，避免同名私有 PEM 混入安装包。
+            runtime_policy = (relative == '_internal/codex-rejected-cas.pem'
+                              and hashlib.sha256(path.read_bytes()).hexdigest()
+                              == 'c916ce1b14ed8ca69e9b5c9fab22799a900dd610d6d4ec9b1347f4fd48e53718')
             if (lower == 'qmldir' or suffix in {'.qml', '.qmltypes'}
                     or (suffix == '.dll' and lower.startswith(('qt6qml', 'qt6quick')))
                     or (suffix == '.pyd' and lower.startswith(('qtqml', 'qtquick')))):
@@ -37,7 +42,7 @@ def validate_app_tree(root):
             if (lower in forbidden or lower.startswith('.env.')
                     or (lower.startswith('cookies') and suffix in {'.txt', '.dat'})
                     or suffix in {'.ini', '.log', '.key', '.p12', '.pfx', '.tmp', '.bak'}
-                    or (suffix == '.pem' and relative != '_internal/certifi/cacert.pem')):
+                    or (suffix == '.pem' and relative != '_internal/certifi/cacert.pem' and not runtime_policy)):
                 raise ValueError(f'Private or temporary file in application: {relative}')
             files.append(path)
     return sorted(files)

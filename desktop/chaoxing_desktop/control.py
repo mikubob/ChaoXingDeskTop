@@ -3,6 +3,14 @@ import json
 import queue
 import threading
 import time
+from enum import Enum
+
+
+class ChapterResult(Enum):
+    SUCCESS = 0
+    ERROR = 1
+    NOT_OPEN = 2
+    PENDING = 3
 
 
 class Cancelled(BaseException):

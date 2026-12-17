@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
@@ -10,11 +9,14 @@ import sys
 import threading
 import queue
 import uuid
-from .control import RunControl, Cancelled, ResumeFailed, checkpoint, wait as controlled_wait
+from .control import ChapterResult, RunControl, Cancelled, ResumeFailed, checkpoint, wait as controlled_wait
 from .image_cache import profile_image_cache, remove_image_cache
 from .query_result import safe_record
 
-from .config import Redactor, course_key, resource_root, select_courses
+from .config import MAX_CHAPTERS, MAX_COURSES, Redactor, course_key, resource_root, select_courses
+
+
+_log_context = threading.local()
 
 
 class Channel:
@@ -28,6 +30,8 @@ class Channel:
 
     def send(self, event_type: str, **values):
         if "message" in values:
+            if event_type == 'log' and getattr(_log_context, 'course', ''):
+                values['message'] = f"【{_log_context.course}】{values['message']}"
             values["message"] = self.redactor(str(values["message"]))
             if event_type == "log" and len(values["message"]) > 4096:
                 values["message"] = values["message"][:4075] + " …[日志过长，已截断]"
@@ -136,12 +140,11 @@ def demo(channel, command):
             tasks = [task for task in tasks if task['id'] in wanted]
     channel.send("tasks", tasks=tasks)
     for task in tasks:
-        checkpoint(channel)
         if task['id'] in completed:
             channel.send("task", id=task["id"], status="success")
-            continue
-        channel.send("task", id=task["id"], status="running")
-        channel.send("log", message=f"正在处理 {task['course']} / {task['title']}", level="INFO")
+
+    def process(task):
+        channel.send("log", message=f"正在处理 {task['title']}", level="INFO")
         if task['pointId'] == '0':
             audio = task['courseId'] == 'demo-102'
             duration = 75 if audio else 120
@@ -149,7 +152,7 @@ def demo(channel, command):
                 channel.send('media', id=task['id'], name='离线演示音频' if audio else '离线演示视频',
                              kind='Audio' if audio else 'Video', duration=duration, position=position,
                              verified=position == duration)
-                controlled_wait(channel, .15)
+                controlled_wait(channel, .6)
         else:
             controlled_wait(channel, .6)
         if '练习' in task['title']:
@@ -198,43 +201,82 @@ def demo(channel, command):
                 submit_status='draft', task_status='pending', elapsed_ms=0,
                 reason='离线示例：随机选择 + 固定好，AI 调用 0 次，未访问课程或提交。',
                 questions=context.questions, answers=answers))
-        channel.send("task", id=task["id"], status="success")
-    channel.send("done", success=len(tasks), failed=0, skipped=0, pending=0, demo=True)
+        return ChapterResult.SUCCESS
+
+    pending = [task for task in tasks if task['id'] not in completed]
+    statuses = run_tasks(channel, pending, process, command['config']['common'], ChapterResult,
+                         verify=lambda _: 'success')
+    failed = sum(status == 'failed' for status in statuses.values())
+    channel.send("done", success=len(tasks) - failed, failed=failed, skipped=0, pending=0, demo=True)
 
 
 def run_tasks(channel, tasks, process, config, result_enum, verify=None):
+    """课程按目录顺序补位，课程内的重试与核验不等待其他课程。"""
+    limit = config.get('course_jobs', 1)
+    if type(limit) is not int or not 1 <= limit <= MAX_COURSES:
+        raise ValueError(f'同时处理的课程门数必须是 1–{MAX_COURSES} 的整数。')
+    courses = {}
+    for task in tasks:
+        course = task.get('course_data', task)
+        key = course_key(course) if 'courseId' in course else task.get('serial_course')
+        courses.setdefault(key, []).append(task)
+    if not courses:
+        return {}
+    count = min(limit, len(courses))
+    # 多课共享原有的章节并发上限，每门都有可用名额。
+    jobs = min(config['jobs'], MAX_CHAPTERS // count)
+
+    def run_course(chapters):
+        checkpoint(channel)
+        _log_context.course = chapters[0].get('course', '')
+        return _run_chapters(channel, chapters, process, dict(config, jobs=jobs), result_enum, verify)
+
+    statuses = {}
+    with ThreadPoolExecutor(max_workers=count) as executor:
+        for results in executor.map(run_course, courses.values()):
+            statuses.update(results)
+    return statuses
+
+
+def _run_chapters(channel, tasks, process, config, result_enum, verify):
     """有解锁顺序的课程逐章推进，其余章节可并发处理。"""
     statuses = {}
-    pending = list(tasks)
+    if 'serial_course' in tasks[0]:
+        following = iter(tasks)
+        task = next(following)
+        while task is not None:
+            status = _run_task(channel, task, process, config, result_enum, verify, 0)
+            statuses[task['id']] = status
+            next_task = next(following, None)
+            if next_task and status in ('pending', 'failed', 'skipped'):
+                next_task = _hold_chapters(channel, task, next_task, following, statuses)
+            task = next_task
+        return statuses
+
+    pending = tasks
     for attempt in range(5):
         checkpoint(channel)
         retry = []
-        groups = {}
-        for task in pending:
-            groups.setdefault(task.get('serial_course', task['id']), []).append(task)
-        ready = deque((group[0], iter(group[1:])) for group in groups.values())
+        ready = iter(pending)
         with ThreadPoolExecutor(max_workers=config["jobs"]) as executor:
             futures = {}
-            while ready or futures:
+            while True:
                 checkpoint(channel)
-                while ready and len(futures) < config["jobs"]:
-                    task, following = ready.popleft()
+                while len(futures) < config["jobs"]:
+                    task = next(ready, None)
+                    if task is None:
+                        break
                     future = executor.submit(_run_task, channel, task, process, config, result_enum, verify, attempt)
-                    futures[future] = (task, following)
+                    futures[future] = task
+                if not futures:
+                    break
                 completed, _ = wait(futures, timeout=.1, return_when=FIRST_COMPLETED)
                 for future in completed:
-                    task, following = futures.pop(future)
-                    status = future.result()
-                    if 'serial_course' not in task:
-                        status = _verify_result(channel, task, status, verify)
+                    task = futures.pop(future)
+                    status = _verify_result(channel, task, future.result(), verify)
                     statuses[task['id']] = status
                     if status == 'retry':
                         retry.append(task)
-                    next_task = next(following, None)
-                    if next_task and status in ('pending', 'failed', 'skipped'):
-                        next_task = _hold_chapters(channel, task, next_task, following, statuses)
-                    if next_task is not None:
-                        ready.appendleft((next_task, following))
         if not retry:
             break
         channel.send("log", message=f"等待重试 {len(retry)} 个章节（第 {attempt + 2}/5 轮）。", level="WARNING")
@@ -263,6 +305,7 @@ def _hold_chapters(channel, task, next_task, following, statuses):
 
 
 def _run_task(channel, task, process, config, result_enum, verify, attempt):
+    _log_context.course = task.get('course', '')
     ordered = 'serial_course' in task
     while True:
         checkpoint(channel)
@@ -310,7 +353,8 @@ def _task_status(result, task, attempt, channel, config, result_enum):
     elif result == result_enum.NOT_OPEN:
         action = config["notopen_action"]
         if action == "ask":
-            answer = channel.ask(f"章节「{task['title']}」未开放。", kind="choice",
+            course = f"「{task['course']}」的" if task.get('course') else ''
+            answer = channel.ask(f"{course}章节「{task['title']}」未开放。", kind="choice",
                                  choices=[{"label": "跳过当前章节", "value": "y"},
                                           {"label": "停止任务", "value": "n"}])
             if answer.strip().lower() not in ("y", "yes"):
@@ -661,6 +705,10 @@ def main() -> int:
                 channel.image_cache_dir = directory
         if command.get("action") == "probe":
             load_core(channel)
+            # 直接走课程请求的 TLS 初始化路径，离线发现冻结包遗漏的证书文件。
+            from requests.certs import where
+            from urllib3.util.ssl_ import create_urllib3_context
+            create_urllib3_context().load_verify_locations(cafile=where())
             from api.cxsecret_font import fonthash_dao
             # Exercise the packaged v2 helper and Qt image codec without any
             # credential or network request (the worker has no QApplication).

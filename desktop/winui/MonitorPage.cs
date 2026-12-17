@@ -33,6 +33,8 @@ public sealed partial class MainWindow
     private bool followLogs = true;
     private bool resettingFilters;
     private Pivot? resultTabs;
+    private readonly ListView taskCourses = new();
+    private readonly Border coursePane = new();
     private int questionsTabIndex = 1;
     private string questionTask = "";
     private bool syncingQuestionSearch;
@@ -126,9 +128,40 @@ public sealed partial class MainWindow
                 ? (scope.Length > 0 ? "原范围：" + scope + "\n" : "") + J.S(state, "reason")
                 : "";
         });
-        tasks.Children.Add(Column(Card(Column(statGrid, taskProgress)), StretchRow(verifyChapters, records), resumeCard));
-        tasks.Children.Add(taskArea);
-        Grid.SetRow(taskArea, 1);
+        var stats = Card(Column(statGrid, taskProgress));
+        stats.Padding = new Thickness(18, 10, 18, 12);
+        tasks.Children.Add(Column(stats, StretchRow(verifyChapters, records), resumeCard));
+        var details = new Grid();
+        details.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        details.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        taskCourses.ItemTemplate = (DataTemplate)Root.Resources["TaskCourseTemplate"];
+        taskCourses.ItemContainerStyle = StretchListStyle();
+        taskCourses.SelectionMode = ListViewSelectionMode.Single;
+        AutomationProperties.SetName(taskCourses, "按课程查看章节任务");
+        taskCourses.SelectionChanged += (_, _) =>
+        {
+            if (refreshing || taskCourses.SelectedIndex < 0) return;
+            taskCourses.ScrollIntoView(taskCourses.SelectedItem);
+            ShowCourseTasks(taskList);
+            if (taskList.Items.Count > 0) taskList.ScrollIntoView(taskList.Items[0]);
+        };
+        taskCourses.SizeChanged += (_, args) =>
+        {
+            if (args.NewSize.Height < args.PreviousSize.Height && taskCourses.SelectedItem is RecordRow selected)
+                taskCourses.ScrollIntoView(selected);
+        };
+        coursePane.Background = ThemeBrush("SurfaceBrush");
+        coursePane.CornerRadius = new CornerRadius(8);
+        coursePane.Margin = new Thickness(0, 0, 12, 0);
+        coursePane.Padding = new Thickness(4);
+        coursePane.Visibility = Visibility.Collapsed;
+        coursePane.Child = taskCourses;
+        details.SizeChanged += (_, _) => coursePane.Width = Math.Clamp(details.ActualWidth * .27, 204, 300);
+        details.Children.Add(coursePane);
+        details.Children.Add(taskArea);
+        Grid.SetColumn(taskArea, 1);
+        tasks.Children.Add(details);
+        Grid.SetRow(details, 1);
         var tabs = Tabs(("章节任务", tasks), ("逐题结果", FilteredResults("questions")),
             ("讨论记录", FilteredResults("discussions")), ("投票／问卷", FilteredResults("activities")),
             ("需处理", FilteredResults("attention")), ("运行日志", BuildLogs()));
@@ -142,6 +175,37 @@ public sealed partial class MainWindow
         grid.Children.Add(tabs);
         Grid.SetRow(tabs, 1);
         return grid;
+    }
+
+    private void RefreshTaskCourses(ListView taskList)
+    {
+        var courses = J.A(backend.State["taskCourses"]).ToArray();
+        coursePane.Visibility = courses.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var rows = new List<RecordRow>();
+        if (courses.Length > 1)
+        {
+            int active = courses.Count(c => J.S(c, "status") == "running");
+            int waiting = courses.Count(c => J.S(c, "status") == "waiting");
+            rows.Add(new RecordRow(new JsonObject
+            {
+                ["id"] = "all", ["title"] = $"全部课程（{courses.Length}）",
+                ["statusText"] = $"进行中 {active} 门 · 排队 {waiting} 门",
+                ["subtitle"] = $"并发上限 {Value("common", "course_jobs")} 门",
+            }, taskCourse: true));
+        }
+        rows.AddRange(courses.Select(c => new RecordRow(c, taskCourse: true)));
+        SyncRows("taskCourses", taskCourses, rows);
+        if (rows.Count > 0 && taskCourses.SelectedIndex < 0) taskCourses.SelectedIndex = 0;
+        ShowCourseTasks(taskList);
+    }
+
+    private void ShowCourseTasks(ListView list)
+    {
+        var tasks = J.A(backend.State["tasks"]);
+        if (taskCourses.SelectedIndex > 0 && taskCourses.SelectedItem is RecordRow course)
+            tasks = tasks.Where(t => J.S(t, "courseId") == J.S(course.Data, "courseId") &&
+                                     J.S(t, "clazzId") == J.S(course.Data, "clazzId"));
+        SyncRows("tasks", list, tasks.Select(task => new RecordRow(task)));
     }
 
     private UIElement BuildLogs()
@@ -409,6 +473,7 @@ public sealed partial class MainWindow
         // answer or a start confirmation owns its own queued dialog and is
         // never dismissed here; only a stale result detail is closed.
         resetGeneration++;
+        if (taskCourses.Items.Count > 0) taskCourses.SelectedIndex = 0;
         resettingFilters = true;
         try
         {
@@ -546,6 +611,11 @@ public sealed partial class MainWindow
         string signature = backend.State[name]?.ToJsonString() ?? "[]";
         if (listSignatures.GetValueOrDefault(name) == signature) return;
         listSignatures[name] = signature;
+        if (name == "tasks")
+        {
+            RefreshTaskCourses(list);
+            return;
+        }
         SyncRows(name, list, J.A(backend.State[name]).Select(n => new RecordRow(n, question: name == "questions")));
     }
     private void SyncRows(string name, ListView list, IEnumerable<RecordRow> incoming)

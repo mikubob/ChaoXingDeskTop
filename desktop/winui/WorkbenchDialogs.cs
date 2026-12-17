@@ -12,7 +12,11 @@ public sealed partial class MainWindow
     private void HandleEvent(string name, JsonArray args)
     {
         if (name == "coursesLoaded") coursesLoadedPending = true;
-        else if (name == "pageRequested") Navigation.SelectedIndex = args[0]?.GetValue<int>() ?? 0;
+        else if (name == "pageRequested")
+        {
+            Navigation.SelectedIndex = args[0]?.GetValue<int>() ?? 0;
+            if (Navigation.SelectedIndex == 4 && resultTabs != null) resultTabs.SelectedIndex = 0;
+        }
         else if (name == "fieldRequested")
         {
             string section = args[0]?.ToString() ?? "", key = args[1]?.ToString() ?? "";

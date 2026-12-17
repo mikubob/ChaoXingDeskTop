@@ -1,5 +1,6 @@
 # No QML engine or Qt Quick frontend in native releases.
 from pathlib import Path
+import ssl
 import sys
 from importlib.metadata import distributions
 from packaging.utils import canonicalize_name
@@ -23,10 +24,14 @@ for dist in distributions():
     }:
         metadata.extend(copy_metadata(name))
 
+# 部分 Python 运行时创建 TLS 上下文时会读取 ssl.py 同目录下的证书拒绝列表。
+ssl_policy = Path(ssl.__file__).with_name('codex-rejected-cas.pem')
+ssl_data = [(str(ssl_policy), '.')] if ssl_policy.is_file() else []
+
 a = Analysis(
     [str(root / 'backend.py')], pathex=[str(root), str(root / 'vendor/chaoxing')],
     binaries=[],
-    datas=[(str(root / 'vendor/chaoxing/resource'), 'vendor/chaoxing/resource')]
+    datas=ssl_data + [(str(root / 'vendor/chaoxing/resource'), 'vendor/chaoxing/resource')]
           + collect_data_files('ddddocr', includes=['common_old.onnx']) + metadata,
     hiddenimports=collect_submodules('api') + ['chaoxing_desktop.runtime', 'lxml.etree', 'pyaes'],
     excludes=['cv2', 'ddddocr', 'PySide6.QtWidgets',

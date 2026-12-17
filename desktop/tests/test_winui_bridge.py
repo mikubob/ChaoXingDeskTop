@@ -138,6 +138,8 @@ class WinUIBridgeTests(unittest.TestCase):
                     self.assertEqual(state['data']['values']['ai']['image_confirm_policy'], 'ask')
                     self.assertEqual(state['data']['values']['desktop']['auto_save'], 'false')
                     self.assertEqual(state['data']['courses'], [])
+                    self.assertEqual(state['data']['values']['common']['course_jobs'], '1')
+                    result('setValue', 'common', 'course_jobs', '8')
 
                     result('setValue', 'common', 'speed', '1.5')
                     self.assertIs(result('save'), True)
@@ -145,6 +147,7 @@ class WinUIBridgeTests(unittest.TestCase):
                     config = configparser.ConfigParser(interpolation=None)
                     config.read_string(saved.decode('utf-8'))
                     self.assertEqual(config.get('common', 'speed'), '1.5')
+                    self.assertEqual(config.getint('common', 'course_jobs'), 8)
 
                     result('fileAction', 'export_diagnostics', path=str(diagnostics))
                     self.assertIn('[common]', diagnostics.read_text(encoding='utf-8'))
@@ -154,6 +157,12 @@ class WinUIBridgeTests(unittest.TestCase):
                     reply, _ = call('fileAction', 'export_diagnostics', path=123)
                     self.assertEqual(reply['error'], '文件路径无效')
 
+                    result('setValue', 'common', 'course_jobs', '9')
+                    invalid_save, messages = call('save')
+                    self.assertIs(invalid_save['result'], False)
+                    self.assertIn(dict(type='event', name='fieldRequested', args=['common', 'course_jobs']), messages)
+                    self.assertEqual(settings.read_bytes(), saved)
+                    result('setValue', 'common', 'course_jobs', '8')
                     result('setValue', 'common', 'speed', '3')
                     invalid_save, messages = call('save')
                     self.assertIs(invalid_save['result'], False)

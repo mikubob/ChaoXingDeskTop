@@ -36,7 +36,7 @@ public sealed class RecordRow : INotifyPropertyChanged
     }
 
     private void Changed(string property) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
-    public RecordRow(JsonNode data, bool course = false, bool ids = false, bool question = false)
+    public RecordRow(JsonNode data, bool course = false, bool ids = false, bool question = false, bool taskCourse = false)
     {
         Data = data;
         Title = J.S(data, "title", J.S(data, "question"));
@@ -50,10 +50,22 @@ public sealed class RecordRow : INotifyPropertyChanged
             _ => "AccentBrush",
         }];
         Background = (SolidColorBrush)Application.Current.Resources[Selected ? "CourseSelectionBrush" : "SurfaceBrush"];
-        var progress = data[course ? "progress" : "media"];
-        ProgressVisibility = progress?[course ? "total" : "duration"] != null ? Visibility.Visible : Visibility.Collapsed;
-        Progress = course ? 100.0 * J.I(progress, "completed") / Math.Max(1, J.I(progress, "total")) : J.I(progress, "percent");
-        if (course)
+        var progress = data[course || taskCourse ? "progress" : "media"];
+        ProgressVisibility = progress?[course || taskCourse ? "total" : "duration"] != null ? Visibility.Visible : Visibility.Collapsed;
+        Progress = course || taskCourse ? 100.0 * J.I(progress, "completed") / Math.Max(1, J.I(progress, "total")) : J.I(progress, "percent");
+        if (taskCourse)
+        {
+            Status = J.S(data, "statusText");
+            Subtitle = progress == null ? J.S(data, "subtitle") :
+                $"已处理 {J.I(progress, "completed")}/{J.I(progress, "total")} · 已确认 {J.I(data, "confirmed")}";
+            if (J.S(data, "status") == "running")
+            {
+                int pending = J.I(data, "pending"), failed = J.I(data, "failed");
+                if (pending > 0) Status += $" · 待核验 {pending}";
+                if (failed > 0) Status += $" · 失败 {failed}";
+            }
+        }
+        else if (course)
         {
             Subtitle = J.S(data, "teacher") + " · " + J.S(data, "desc", "班级 " + J.S(data, "clazzId"));
             if (ids) Subtitle += " · 课程 " + J.S(data, "courseId") + " / 班级 " + J.S(data, "clazzId");

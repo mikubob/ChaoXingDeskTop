@@ -1,5 +1,5 @@
 """WinUI 设置表单、配置校验和排障导出共用的字段定义。"""
-from .config import BANK_REVIEW_POLICIES, DISCUSSION_LEVELS, ACTIVITY_CHOICES, ACTIVITY_TEXTS
+from .config import BANK_REVIEW_POLICIES, DISCUSSION_LEVELS, ACTIVITY_CHOICES, ACTIVITY_TEXTS, MAX_COURSES, MAX_CHAPTERS
 
 
 def field(title, section, key, kind="text", low=0, high=100, choices=(), hint="", depends=None):
@@ -32,12 +32,13 @@ SCHEMA = {
               hint="关闭时仅保存本地草稿。与测验自动提交分别控制；发布未知时不重复提交。"),
     ])],
     "learning": [
-        group("学习与任务调度", "设置在下一次启动任务时生效。", [
-            field("视频倍速", "common", "speed", "number", 1, 2),
-            field("同时处理的章节数", "common", "jobs", "integer", 1, 16),
+        group("学习与任务调度", f"下次开始任务时生效。多门课程合计最多同时处理 {MAX_CHAPTERS} 章，需逐章解锁的课程按顺序处理。", [
+            field("同时处理的课程门数", "common", "course_jobs", "integer", 1, MAX_COURSES),
+            field("每门课同时处理的章节数", "common", "jobs", "integer", 1, MAX_CHAPTERS),
             field("未开放章节", "common", "notopen_action", "choice", choices=[("重试（最多 5 轮）", "retry"), ("询问后跳过或停止", "ask"), ("直接跳过", "continue")]),
             field("重试间隔 / 秒", "common", "retry_interval", "number", .1, 3600,
                   depends=dict(section='common', key='notopen_action', value='retry', reason='选择重试未开放章节后生效')),
+            field("视频倍速", "common", "speed", "number", 1, 2),
         ]),
         group("章节检测与学习次数", "仅允许一次作答的课程请保持重做关闭。", [
             field("忽略完成缓存重新检查", "common", "ignore_completion_cache", "bool",

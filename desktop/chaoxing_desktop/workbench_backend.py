@@ -13,7 +13,7 @@ from .config import BANKS, Redactor, course_key, data_dir, defaults, is_secret, 
 from .controller import Controller
 from .settings_schema import SCHEMA
 from .settings import restore_credentials, serialize_settings, settings_snapshot
-from .models import LogModel, LogFilter, TaskModel, TERMINAL
+from .models import LogModel, LogFilter, TaskModel, PROCESSED, TERMINAL
 from .log_store import LogStore, AsyncLogStore
 from .question_model import QuestionModel, QuestionFilter
 from .discussion_model import DiscussionModel, DiscussionFilter, safe_record as safe_discussion
@@ -409,7 +409,7 @@ class WorkbenchBackend(QObject):
                     resumeScoped=self._resume is not None,
                     resume=dict(self.resumeState),
                     total=total, success=counts["success"], pending=counts["pending"] + counts["processed"],
-                    failed=counts["failed"], progress=round(100 * sum(counts[s] for s in TERMINAL) / total) if total else 0,
+                    failed=counts["failed"], progress=round(100 * sum(counts[s] for s in PROCESSED) / total) if total else 0,
                     saveState=self.save_state, settingsDirty=self.settings_dirty, aiStatus=self.ai_status,
                     cookie=self._cookie_exists,
                     activeAccount=self.account_store.active if self.account_store else '',
@@ -671,7 +671,7 @@ class WorkbenchBackend(QObject):
                            counts=counts, total=len(self.tasks), retained=len(tasks), tasks=tasks,
                            courses=[dict(title=self._redactor(c['title'])[:200], courseId=str(c['courseId']), clazzId=str(c['clazzId'])) for c in self.courses
                                     if course_key(c) in self.selected][:1000],
-                           policy=diagnostic_config(defaults() if self.demo_mode else self.config), ai=dict(self.ai_usage))
+                           policy=diagnostic_config(self.demo_config() if self.demo_mode else self.config), ai=dict(self.ai_usage))
             RunHistory(data_dir(), self._history_account).save(summary)
             self.history_error = ''
             return True
@@ -753,15 +753,24 @@ class WorkbenchBackend(QObject):
                                        fingerprint=self.service_fingerprint(key), message=self.redact(message))
         self.providersChanged.emit()
 
+    def demo_config(self):
+        """演示仅沿用调度和人工补全选项，不携带账号及服务配置。"""
+        config = defaults()
+        for key in ('course_jobs', 'jobs'):
+            config['common'][key] = self.config['common'][key]
+        config['desktop']['manual_fallback'] = self.config['desktop']['manual_fallback']
+        return config
+
     @property
     def strategySummary(self):
-        c = defaults() if self.demo_mode else self.config
+        c = self.demo_config() if self.demo_mode else self.config
         on = lambda s, k: c[s][k].lower() == 'true'
         row = self.account_store.get(self.account_store.active) if self.account_store else None
         banks = [PROVIDER_SPECS[k].title for k in c['question_bank']['providers'].split(',') if k in PROVIDER_SPECS]
         lines = [f"账号：{'离线示例' if self.demo_mode else row['label'] if row else '未选择'}",
                  f"课程：已选 {len(self.selected)} 门（搜索隐藏 {self.summary['hiddenCount']} 门）",
-                 f"章节并发 {c['common']['jobs']} · 倍速 {c['common']['speed']} · 重做 {'开启，最多 ' + c['common']['work_max_retries'] + ' 次' if on('common', 'work_redo_enabled') else '关闭'}",
+                 f"同时处理 {c['common']['course_jobs']} 门课 · 每门最多 {c['common']['jobs']} 章",
+                 f"倍速 {c['common']['speed']} · 重做 {'开启，最多 ' + c['common']['work_max_retries'] + ' 次' if on('common', 'work_redo_enabled') else '关闭'}",
                  '完成缓存：' + ('忽略缓存，重新检查所选任务' if on('common', 'ignore_completion_cache') else '跳过缓存已完成任务'),
                  '题库顺序：' + (' → '.join(banks) or '关闭'),
                  f"AI {'开启' if on('ai', 'enabled') else '关闭'} · 图片识别 {'开启' if on('ai', 'vision') else '关闭'} · 人工 {'开启' if on('desktop', 'manual_fallback') else '关闭'} · 随机 {'开启' if on('desktop', 'random_fallback') else '关闭'}",
@@ -1073,7 +1082,7 @@ class WorkbenchBackend(QObject):
                 raise ValueError('旧后台尚未确认退出，暂不能续跑。')
         config = defaults() if demo else self.config
         if demo and action == 'run':
-            config['desktop']['manual_fallback'] = self.config['desktop']['manual_fallback']
+            config = self.demo_config()
         if action == "courses" and not demo:
             account = defaults()
             for key in ('username', 'password', 'use_cookies'):
@@ -1430,7 +1439,7 @@ class WorkbenchBackend(QObject):
         def start():
             if not self.selected:
                 raise ValueError("请至少选择一门课程。")
-            validate(defaults() if self.demo_mode else self.config)
+            validate(self.demo_config() if self.demo_mode else self.config)
             policy = serialize(self.config)
             writing = not self.demo_mode and self._writes_to_platform()
             if writing and self._approved_policy != policy:

@@ -18,7 +18,7 @@ class Result(Enum):
 class OrderedChaptersTest(unittest.TestCase):
     def setUp(self):
         self.channel = SimpleNamespace(send=Mock(), control=None)
-        self.config = dict(jobs=2, notopen_action='retry', retry_interval=1)
+        self.config = dict(course_jobs=2, jobs=2, notopen_action='retry', retry_interval=1)
 
     @staticmethod
     def chapter(key, locked=True):
@@ -157,7 +157,7 @@ class OrderedChaptersTest(unittest.TestCase):
             confirmed.add(task['id'])
             return 'success'
 
-        config = dict(jobs=2, notopen_action='retry', retry_interval=1)
+        config = dict(course_jobs=2, jobs=2, notopen_action='retry', retry_interval=1)
         channel = SimpleNamespace(send=lambda *_args, **_values: None)
         with patch('chaoxing_desktop.worker.controlled_wait') as retry_wait:
             statuses = run_tasks(channel, tasks, process, config, Result, verify)

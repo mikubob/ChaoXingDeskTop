@@ -1,5 +1,4 @@
 """Application orchestration, independent of the reference CLI entry point."""
-from enum import Enum
 import threading
 
 from api.base import Account, Chaoxing, StudyResult
@@ -7,14 +6,7 @@ from api.decode import attachment_kind
 from api.logger import logger
 from api.notification import Notification as Notification  # Exported for worker completion notifications.
 from .answers import build_answers
-from .control import checkpoint, control_of
-
-
-class ChapterResult(Enum):
-    SUCCESS = 0
-    ERROR = 1
-    NOT_OPEN = 2
-    PENDING = 3
+from .control import ChapterResult, checkpoint, control_of
 
 
 def create_client(config, channel, courses_only=False):
