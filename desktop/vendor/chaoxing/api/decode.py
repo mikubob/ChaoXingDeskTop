@@ -598,38 +598,11 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
     q_options = '\n'.join(q_options)
 
     completion_fields = []
-    layout = dict(question_id=question_id, protocol='unsupported', supported=False,
-                  blanks=[], reason='未发现带真实 name 的填空字段；仅 id／编辑器容器不能证明提交映射')
-    if q_type == 'completion' and question_id:
-        unsupported = False
-        for field in div_tag.find_all(['textarea', 'input']):
-            name = field.get('name', '')
-            if (not field.has_attr('disabled') and (field.name == 'textarea' or field.get('type', 'text').lower() == 'text')
-                    and re.fullmatch(r'answer' + re.escape(question_id) + r'(?:[_-]?\d+)?', name)):
-                if name in completion_fields:
-                    layout['reason'] = '同名多空字段需要重复键协议证据，当前不支持'
-                    unsupported = True
-                    break
-                completion_fields.append(name)
-                layout['blanks'].append(dict(order=len(completion_fields), editor_id=field.get('id', ''),
-                                              field=name, existing=field.get_text() if field.name == 'textarea' else field.get('value', '')))
-        # An unmapped editor next to mapped fields can represent additional
-        # blanks or an aggregate protocol. Do not silently count only a subset.
-        editors = div_tag.select('[contenteditable="true"], script[type="text/plain"], iframe')
-        unknown_fields = [f for f in div_tag.find_all(['textarea', 'input'])
-                          if not f.has_attr('disabled') and (f.name == 'textarea' or f.get('type', 'text').lower() == 'text')
-                          and f.get('name', '') not in completion_fields]
-        hidden = [f for f in div_tag.select('input[type="hidden"][name]')
-                  if re.fullmatch(r'answer' + re.escape(question_id) + r'(?:[_-]?\d+)?', f['name'])]
-        if editors or unknown_fields or hidden:
-            unsupported = True
-            layout['reason'] = '编辑器／隐藏答案／未映射输入的提交关联未知，未将部分字段当作完整空位'
-        if completion_fields and not unsupported and len(completion_fields) <= 100:
-            layout.update(protocol='named_inputs', supported=True, reason='')
-        else:
-            completion_fields = []
+    layout = None
+    if q_type == 'completion':
+        layout, completion_fields = _decode_completion_layout(div_tag, question_id)
     return {
-        'completion_layout': layout if q_type == 'completion' else None,
+        'completion_layout': layout,
         'blank_count': len(completion_fields) or None,
         'completion_fields': completion_fields,
         "id": question_id,
@@ -641,6 +614,103 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
             f"answertype{question_id}": q_type_code,
         },
     }
+
+
+def _decode_completion_layout(div_tag, question_id: str) -> Tuple[Dict[str, Any], List[str]]:
+    """解析填空题可核验的提交字段，支持普通命名输入与官方 UEditor answerEditor 表单。"""
+    layout = dict(
+        question_id=question_id,
+        protocol='unsupported',
+        supported=False,
+        blanks=[],
+        reason='未发现带真实 name 的填空字段；仅 id／编辑器容器不能证明提交映射',
+    )
+    if not question_id:
+        return layout, []
+
+    named_re = re.compile(r'answer' + re.escape(question_id) + r'(?:[_-]?\d+)?')
+    editor_re = re.compile(r'answerEditor' + re.escape(question_id) + r'[1-9]\d*')
+
+    def _is_active_text_field(field) -> bool:
+        return not field.has_attr('disabled') and (
+            field.name == 'textarea' or str(field.get('type') or 'text').lower() == 'text'
+        )
+
+    named_fields: List[str] = []
+    editor_fields: List[str] = []
+    unsupported = False
+
+    for field in div_tag.find_all(['textarea', 'input']):
+        if not _is_active_text_field(field):
+            continue
+        name = str(field.get('name') or '')
+        if named_re.fullmatch(name):
+            target = named_fields
+        elif field.name == 'textarea' and editor_re.fullmatch(name):
+            target = editor_fields
+        else:
+            continue
+        if name in target:
+            layout['reason'] = '同名多空字段需要重复键协议证据，当前不支持'
+            unsupported = True
+            break
+        target.append(name)
+        layout['blanks'].append(dict(
+            order=len(layout['blanks']) + 1,
+            editor_id=str(field.get('id') or ''),
+            field=name,
+            existing=field.get_text() if field.name == 'textarea' else str(field.get('value') or ''),
+        ))
+
+    if named_fields and editor_fields:
+        layout['blanks'] = []
+        layout['reason'] = '同时存在多种填空字段协议，无法确定提交映射'
+        return layout, []
+
+    protocol = 'answer_editor' if editor_fields else ('named_inputs' if named_fields else 'unsupported')
+    completion_fields = editor_fields if editor_fields else named_fields
+
+    # 存在未映射编辑器、额外文本输入或隐藏答案域时，不把部分字段当作完整空位。
+    editors = div_tag.select('[contenteditable="true"], script[type="text/plain"], iframe')
+    unknown_fields = [
+        f for f in div_tag.find_all(['textarea', 'input'])
+        if _is_active_text_field(f) and str(f.get('name') or '') not in completion_fields
+    ]
+    hidden = [
+        f for f in div_tag.find_all('input')
+        if str(f.get('type') or '').lower() == 'hidden'
+        and (named_re.fullmatch(str(f.get('name') or '')) or editor_re.fullmatch(str(f.get('name') or '')))
+    ]
+    if not unsupported and (editors or unknown_fields or hidden):
+        unsupported = True
+        layout['reason'] = '编辑器／隐藏答案／未映射输入的提交关联未知，未将部分字段当作完整空位'
+
+    if not unsupported and protocol == 'answer_editor':
+        expected = [f'answerEditor{question_id}{i}' for i in range(1, len(completion_fields) + 1)]
+        if completion_fields != expected:
+            unsupported = True
+            layout['reason'] = '填空编辑器字段编号不连续或顺序异常，未冒险映射'
+
+    if not unsupported and completion_fields:
+        size_inputs = [
+            f for f in div_tag.find_all('input')
+            if str(f.get('type') or '').lower() == 'hidden'
+            and str(f.get('name') or '') == f'tiankongsize{question_id}'
+        ]
+        if size_inputs:
+            values = [str(inp.get('value') or '').strip() for inp in size_inputs]
+            if len(set(values)) != 1 or not re.fullmatch(r'[1-9]\d*', values[0]) or int(values[0]) != len(completion_fields):
+                unsupported = True
+                layout['reason'] = '填空空位数量与 tiankongsize 不一致，未冒险映射'
+
+    if completion_fields and not unsupported and len(completion_fields) <= 100:
+        layout.update(protocol=protocol, supported=True, reason='')
+        return layout, completion_fields
+
+    if not unsupported and len(completion_fields) > 100:
+        layout['reason'] = '填空空位数量超出上限，当前不支持'
+    layout['blanks'] = []
+    return layout, []
 
 
 def _get_question_type(type_code: str) -> str:

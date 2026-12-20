@@ -127,8 +127,14 @@ def demo(channel, command):
              for c in chosen for i, t in enumerate(("01 · 音频学习" if c['courseId'] == 'demo-102' else "01 · 视频学习",
                                                      "02 · 阅读材料", "03 · 章节练习"))]
     resume = command.get('resume')
+    retry_scope = command.get('retry_scope')
     completed = set()
-    if resume is not None:
+    if retry_scope is not None:
+        if not isinstance(retry_scope, dict) or not isinstance(retry_scope.get('targets'), list) or not retry_scope['targets']:
+            raise ValueError('重试题目范围无效，请重新选择需要重试的题目。')
+        wanted = {row['taskId'] for row in retry_scope['targets'] if isinstance(row, dict) and row.get('taskId')}
+        tasks = [task for task in tasks if task['id'] in wanted]
+    elif resume is not None:
         # Mirror the real continuation contract so the offline flow exercises
         # the same narrowing: only the retained task ids run.
         if (not isinstance(resume, dict) or set(resume) != {'tasks', 'courses', 'account', 'uid'}
@@ -316,7 +322,10 @@ def _run_task(channel, task, process, config, result_enum, verify, attempt):
             channel.send("log", message=f"{task['title']}：{type(exc).__name__}: {exc}", level="ERROR")
             result = result_enum.ERROR
         status = _task_status(result, task, attempt, channel, config, result_enum)
-        channel.send('task', id=task['id'], status=status)
+        if status == 'pending' and task.get('quiz_issue'):
+            channel.send('task', id=task['id'], status=status, quiz_issue=task['quiz_issue'])
+        else:
+            channel.send('task', id=task['id'], status=status)
         if not ordered:
             return status
         if status != 'retry':
@@ -429,7 +438,8 @@ def real(channel, command):
         if command['action'] == 'run' and hasattr(cx, 'desktop_quiz_guard'):
             from .quiz_attempts import QuizAttemptStore, QuizGuard
             lineage = command.get('lineage') or uuid.uuid4().hex
-            cx.desktop_quiz_guard = QuizGuard(QuizAttemptStore(command['data_dir'], account_id, uid), lineage, channel)
+            cx.desktop_quiz_guard = QuizGuard(QuizAttemptStore(command['data_dir'], account_id, uid), lineage, channel,
+                                              allow_recovery=resume is None, account_label=row['label'])
     checkpoint(channel)
     if verifying:
         channel.send('verification_progress', phase='courses', message='会话已校验，正在读取课程身份…', completed=0, total=0, reads=0, failures=0, elapsed_ms=0)
@@ -454,6 +464,31 @@ def real(channel, command):
     # other courses or a re-read list cannot silently widen the resumed run.
     resume_scope = None
     resume_courses = []
+    retry_scope = command.get('retry_scope')
+    retry_targets = {}
+    if retry_scope is not None:
+        if resume is not None:
+            raise ValueError('续跑与定向重试不能同时使用。')
+        if (not isinstance(retry_scope, dict)
+                or set(retry_scope) != {'targets'}
+                or not isinstance(retry_scope['targets'], list)
+                or not 1 <= len(retry_scope['targets']) <= 500):
+            raise ValueError('重试题目范围无效，请重新选择需要重试的题目。')
+        for item in retry_scope['targets']:
+            if (not isinstance(item, dict)
+                    or set(item) != {'taskId', 'courseId', 'clazzId', 'pointId', 'workIds'}
+                    or any(not isinstance(item.get(k), str) or not 0 < len(item[k]) <= 256
+                           for k in ('taskId', 'courseId', 'clazzId', 'pointId'))
+                    or not isinstance(item['workIds'], list)
+                    or len(item['workIds']) > 64
+                    or any(not isinstance(w, str) or not 0 < len(w) <= 256 for w in item['workIds'])):
+                raise ValueError('重试题目范围无效，请重新选择需要重试的题目。')
+            key = (item['courseId'], item['clazzId'])
+            by_point = retry_targets.setdefault(key, {})
+            if item['pointId'] in by_point:
+                raise ValueError('重试章节范围重复，请重新选择需要重试的题目。')
+            by_point[item['pointId']] = dict(taskId=item['taskId'], workIds=list(item['workIds']))
+        chosen = [course for course in chosen if course_key(course) in retry_targets]
     if resume is not None:
         if (not isinstance(resume, dict)
                 or set(resume) != {'tasks', 'courses', 'account', 'uid'}
@@ -544,11 +579,23 @@ def real(channel, command):
         except ValueError:
             channel.send('course_progress_failed', **progress_identity(course))
         wanted = resume_scope.get(course_key(course), {}) if resume_scope else None
+        wanted_retry = retry_targets.get(course_key(course)) if retry_scope is not None else None
         if wanted is not None:
             if set(wanted) - {str(point['id']) for point in points}:
                 raise ValueError('续跑的原章节已不在该课程中（可能班级或章节已变化），未启动任何任务；'
                                  '请重新读取课程后手动开始。')
         for i, point in enumerate(points):
+            if wanted_retry is not None:
+                target = wanted_retry.get(str(point['id']))
+                if target is None:
+                    continue
+                task = dict(id=target['taskId'], title=point["title"], course=course["title"],
+                            course_data=course, point=point)
+                if target['workIds']:
+                    task['retry_work_ids'] = list(target['workIds'])
+                tasks.append(task)
+                course_tasks.append(task)
+                continue
             if wanted is not None and str(point['id']) not in wanted:
                 # Newly discovered chapters and other courses stay out of a
                 # resumed run, even when the platform list grew since the stop.
@@ -570,6 +617,8 @@ def real(channel, command):
                     or (not ignore_completion_cache and str(point['id']) in completed)
                     or (resume is not None and point.get('has_finished') is True)):
                 cached_ids.add(task['id'])
+    if retry_scope is not None and not tasks:
+        raise ValueError('未在当前课程中找到所选题目对应的章节，请重新读取课程后再试。')
     chosen = [course for course in chosen
               if any(t['id'] not in cached_ids
                      for t in tasks_by_course[(str(course['courseId']), str(course['clazzId']))])]
@@ -623,12 +672,14 @@ def real(channel, command):
         return 'success' if confirmed else 'pending'
 
     def run_chapter(task):
-        # Only pass the job filter when a continuation actually has one, so the
-        # existing adapter call signature is untouched for normal runs.
-        if task.get('resume_jobs') is None:
-            return core.process_chapter(cx, task["course_data"], task["point"], common["speed"], task['id'])
-        return core.process_chapter(cx, task["course_data"], task["point"], common["speed"], task['id'],
-                                    allowed_jobs=task['resume_jobs'])
+        options = {}
+        if task.get('retry_work_ids') is not None:
+            options['allowed_work_ids'] = task['retry_work_ids']
+        elif task.get('resume_jobs') is not None:
+            options['allowed_jobs'] = task['resume_jobs']
+        result = core.process_chapter(cx, task["course_data"], task["point"], common["speed"], task['id'], **options)
+        task['quiz_issue'] = getattr(getattr(cx, 'desktop_media_context', None), 'quiz_issue', None)
+        return result
 
     statuses = run_tasks(channel, [t for t in tasks if t['id'] not in cached_ids],
                          run_chapter, common, core.ChapterResult, verify=verify_task)
@@ -659,7 +710,7 @@ def real(channel, command):
                     remember_result(task, True)
                 statuses[task["id"]] = status
                 channel.send("task", id=task["id"], status=status)
-    if common["add_learning_count"] and resume_scope is None:
+    if common["add_learning_count"] and resume_scope is None and retry_scope is None:
         # Appending learning counts walks every chapter of the course, which
         # would touch confirmed and new chapters outside the stopped scope.
         channel.send("log", message="开始执行章节学习次数追加。", level="INFO")
@@ -668,6 +719,8 @@ def real(channel, command):
                 channel.send('log', level='INFO', message=f"「{course['title']}」有章节等待前章完成，本轮不追加学习次数。")
                 continue
             core.increase_learning_count_for_course(cx, course, common)
+    elif common["add_learning_count"] and retry_scope is not None:
+        channel.send('log', level='INFO', message='定向重试不执行整课学习次数追加。')
     elif common["add_learning_count"]:
         channel.send('log', level='WARNING', message='续跑不执行整课学习次数追加；如需追加请手动新开一轮。')
     counts = {s: list(statuses.values()).count(s) for s in ("success", "failed", "skipped", "pending", "blocked")}

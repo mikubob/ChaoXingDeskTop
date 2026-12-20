@@ -902,7 +902,7 @@ class Chaoxing:
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6,ja;q=0.5",
             },
             allow_redirects=False,
-            timeout=(10, 20),
+            timeout=(10, 45),
         )
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
@@ -970,6 +970,19 @@ class Chaoxing:
         feedback_history = None
         last_submitted_score = None
         guard = self.desktop_quiz_guard
+        context = getattr(self, 'desktop_media_context', None)
+        job_number = getattr(context, 'job_number', None)
+        submit_enabled = self.tiku.get_submit_params() == ''
+        previous = None
+        draft_only = False
+
+        def pending(reason, *, unknown=False):
+            logger.warning(reason)
+            issue = getattr(context, 'quiz_issue', None)
+            if context is not None and (not issue or (unknown and not issue['unknown'])):
+                prefix = f'任务点 {job_number} · ' if job_number else ''
+                context.quiz_issue = dict(reason=prefix + reason, unknown=unknown)
+            return StudyResult.PENDING
 
         for attempt in range(max_retries + 1):
             checkpoint(self)
@@ -995,10 +1008,15 @@ class Chaoxing:
 
             work = _work_id(_job, questions)
             if guard is not None and attempt == 0:
-                blocked = guard.unresolved(_course, work)
-                if blocked:
-                    logger.warning(blocked)
-                    return StudyResult.PENDING
+                chapter = getattr(context, 'chapter', '')
+                if chapter and job_number:
+                    chapter += f' · 任务点 {job_number}'
+                review = guard.review(_course, work, chapter, len(questions['questions']),
+                                      submit=submit_enabled)
+                if review.blocked:
+                    return pending(review.blocked, unknown=review.unknown)
+                previous, draft_only = review.previous, review.draft_only
+                checkpoint(self)
 
             # 2. 设置上一轮错误反馈（供AI重新作答时参考）
             if feedback_history and hasattr(self.tiku, 'set_work_feedback'):
@@ -1076,7 +1094,6 @@ class Chaoxing:
                         answer = ""
                         q[f'answerSource{q["id"]}'] = "missing"
                     else:
-                        logger.info(f'成功获取到答案：{safe_text(answer, image_placeholder="[图片]")}')
                         filled_answers += 1
                         if q.get("desktop_answer_source") == "random":
                             q[f'answerSource{q["id"]}'] = "random"
@@ -1086,13 +1103,17 @@ class Chaoxing:
                             found_answers += 1
                 # 填充答案
                 q["answerField"][f'answer{q["id"]}'] = answer if q['type'] != 'completion' or q.get('completion_fields') == [f'answer{q["id"]}'] else ''
-                logger.info(f'{safe_text(q["title"], image_placeholder="[图片]")} 填写答案为 {safe_text(answer, image_placeholder="[图片]")}')
+                logger.info(f'{safe_text(q["title"], image_placeholder="[图片]")} 本地答案：{safe_text(answer, image_placeholder="[图片]")}')
             cover_rate = (found_answers / total_questions) * 100
             logger.info(f"章节检测题库覆盖率： {cover_rate:.0f}%")
             if random_answers:
                 logger.info(f"本章节随机填入 {random_answers} 道答案（不计入题库覆盖率）")
             # 提交模式  现在与题库绑定,留空直接提交, 1保存但不提交
-            if self.tiku.get_submit_params() == "1":
+            if previous is not None and filled_answers != total_questions:
+                return pending(f'测验仅补全 {filled_answers}/{total_questions} 题，本次未写入。请在学习通核对并补答。', unknown=True)
+            if draft_only:
+                questions["pyFlag"] = "1"
+            elif not submit_enabled:
                 questions["pyFlag"] = "1"
                 logger.info("测验自动提交已关闭，本次仅保存。可在「题库与 AI → 答案处理」开启自动提交。")
             elif filled_answers == total_questions and (cover_rate >= self.tiku.COVER_RATE * 100 or getattr(self.tiku, "RANDOM_FALLBACK", False)):
@@ -1108,8 +1129,11 @@ class Chaoxing:
                 if q['type'] == 'completion':
                     from chaoxing_desktop.completion import layout_error
                     if not layout_error(q):
-                        for field in q.get('completion_fields', []):
+                        fields = q.get('completion_fields', [])
+                        for field in fields:
                             questions[field] = q['answerField'].get(field, '')
+                        if (q.get('completion_layout') or {}).get('protocol') == 'answer_editor':
+                            questions.setdefault(f'tiankongsize{q["id"]}', str(len(fields)))
                 else:
                     questions[f'answer{q["id"]}'] = q['answerField'][f'answer{q["id"]}']
 
@@ -1118,28 +1142,25 @@ class Chaoxing:
             # 4. 提交
             checkpoint(self)
             submitting = questions["pyFlag"] == ""
-            if guard is not None and submitting:
-                # The intent must survive a kill between this POST and its
-                # response, so it never depends on in-memory worker state.
-                # The real retry index decides whether this is the explicitly
-                # configured same-run redo; anything else fails closed here,
-                # before a single byte leaves the machine.
-                guard.start(_course, work, redo=attempt > 0)
+            if guard is not None and (submitting or previous is not None):
+                try:
+                    guard.start(_course, work, redo=attempt > 0, previous=previous)
+                except ValueError as exc:
+                    return pending(str(exc))
+            action = '交卷' if submitting else '暂存'
+            unknown = f'测验{action}结果未知，请先在学习通核对，确认未交卷后重新开始任务。'
             try:
                 res = self._post_work_once(_session, questions)
-            except requests.RequestException:
-                if guard is None or not submitting:
-                    raise
-                logger.warning('章节测验提交结果未知，请在平台人工核验。')
-                return StudyResult.PENDING
+            except (requests.RequestException, ValueError) as exc:
+                # 请求异常文本可能包含会话参数，只记录类型。
+                return pending(f'{unknown}（{type(exc).__name__}）', unknown=True)
             if res.status_code == 200:
                 try:
                     res_json = res.json()
                     if not isinstance(res_json, dict) or type(res_json.get('status')) is not bool:
                         raise ValueError
                 except (ValueError, TypeError):
-                    logger.error('答题保存／提交响应不可读，平台结果未确认；答案采用不代表平台保存成功')
-                    return StudyResult.ERROR if not submitting else StudyResult.PENDING
+                    return pending(f'{unknown}（响应不可读）', unknown=True)
                 if res_json['status']:
                     if guard is not None and submitting:
                         # Keep proof of acceptance: a stop between this response
@@ -1149,21 +1170,19 @@ class Chaoxing:
                     logger.info(f'{"提交" if submitting else "保存"}答题成功 -> {res_json.get("msg", "平台已确认")}')
                 else:
                     logger.error(f'{"提交" if submitting else "保存"}答题失败 -> {res_json.get("msg", "平台拒绝")}')
+                    if previous is not None:
+                        return pending(f'平台拒绝本次{action}，上次交卷结果仍未知。请在学习通核对。', unknown=True)
                     if guard is not None and submitting:
                         # An explicit rejection is the only answer that proves
                         # nothing was stored, so it may clear the record.
                         guard.settle(_course, work, stored=False)
                     return StudyResult.ERROR
             else:
-                logger.error(f'{"提交" if submitting else "保存"}答题失败 -> {res.text}')
-                # 4xx does not prove the platform kept no attempt (timeouts,
-                # gateway pages, replay protection all differ per platform), so
-                # only an explicit 200+status answer settles the intent.
-                return StudyResult.ERROR if not submitting else StudyResult.PENDING
+                return pending(f'{unknown}（HTTP {res.status_code}）', unknown=True)
 
             # 暂存成功仍未交卷，不能作为已完成章节跳过。
             if not submitting:
-                return StudyResult.PENDING
+                return pending('测验答案已暂存，尚未交卷。请在学习通刷新页面，核对后提交。')
 
             # 6. 提交后检查成绩：若未全部正确，则收集错误反馈并重新作答提交
             result_info = self._check_work_result(_session, _course, _job, _job_info, questions)
@@ -1193,7 +1212,7 @@ class Chaoxing:
             # 7. 未全对：收集错误反馈，进入下一轮重做
             feedback_history = result_info.get("feedback", [])
             wrong_count = len(feedback_history)
-            if attempt >= max_retries:
+            if previous is not None or attempt >= max_retries:
                 # 已是最后一轮(含单轮模式), 保留已提交成绩, 不再触发无意义的重做
                 logger.warning(f"章节检测有 {wrong_count}/{total_questions} 题回答错误（成绩 {score} 分），"
                                f"已保留本次成绩, 请人工检查处理")

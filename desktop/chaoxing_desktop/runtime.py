@@ -80,13 +80,14 @@ def process_job(client, course, job, info, speed):
     return StudyResult.ERROR
 
 
-def process_chapter(client, course, point, speed, task_id=None, allowed_jobs=None):
+def process_chapter(client, course, point, speed, task_id=None, allowed_jobs=None, allowed_work_ids=None):
     context = getattr(client, 'desktop_media_context', None)
     if context is not None:
         context.task_id = task_id
         context.chapter = point.get('title', '')
+        context.quiz_issue = None
     try:
-        return _process_chapter(client, course, point, speed, allowed_jobs)
+        return _process_chapter(client, course, point, speed, allowed_jobs, allowed_work_ids)
     finally:
         if context is not None:
             context.task_id = None
@@ -102,14 +103,21 @@ def job_identity(job):
         return (job['type'], job_id, resource_id)
 
 
-def _process_chapter(client, course, point, speed, allowed_jobs=None):
+def _process_chapter(client, course, point, speed, allowed_jobs=None, allowed_work_ids=None):
     if point.get("has_finished"):
         return ChapterResult.SUCCESS
     jobs, info = client.get_job_list(course, point)
     if info.get("notOpen"):
         return ChapterResult.NOT_OPEN
-    task_id = getattr(getattr(client, 'desktop_media_context', None), 'task_id', None)
-    if allowed_jobs is not None:
+    context = getattr(client, 'desktop_media_context', None)
+    task_id = getattr(context, 'task_id', None)
+    if allowed_work_ids is not None:
+        wanted_works = {str(wid).strip() for wid in allowed_work_ids if str(wid).strip()}
+        jobs = [
+            job for job in jobs
+            if job.get('type') == 'workid' and str(job.get('jobid') or '').strip() in wanted_works
+        ]
+    elif allowed_jobs is not None:
         # A chapter that was already scanned before the stop keeps exactly the
         # task points that existed then; newly added ones stay out.
         wanted = {tuple(row) for row in allowed_jobs}
@@ -148,10 +156,11 @@ def _process_chapter(client, course, point, speed, allowed_jobs=None):
         checkpoint(client)
         if job.get('type') in ('video', 'audio'):
             media_index += 1
-            context = getattr(client, 'desktop_media_context', None)
             if context is not None:
                 context.media_index, context.media_total = media_index, media_total
         name = job.get('name') or job.get('title') or job.get('jobid') or job['type']
+        if job.get('type') == 'workid' and context is not None:
+            context.job_number = index + 1
         logger.info('章节「{}」任务点 {}/{}：{}', title, index + 1, len(jobs), name)
         try:
             result = process_job(client, course, job, info, speed)

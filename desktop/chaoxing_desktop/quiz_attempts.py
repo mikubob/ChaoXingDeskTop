@@ -9,10 +9,8 @@ outcome, never produce two unknowns.
 
 States:
 
-* ``intent``   - a POST was sent and its outcome is unknown. It blocks every
-                 later attempt, in any run and any continuation chain. No
-                 read-only read can prove the request did not land, so only a
-                 human can resolve it.
+* ``intent``   - 提交结果未知，阻止一切自动重发。独立新任务中，用户核对
+                 后可为同一条记录授权一次写入。暂存或重交被拒都不解除原保护。
 * ``accepted`` - the platform explicitly answered ``status=true``. It remembers
                  which run *lineage* accepted it, so the continuation of that
                  same run skips it while a genuinely independent start keeps its
@@ -32,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,6 +41,14 @@ STATE_ACCEPTED = 'accepted'
 STATES = (STATE_INTENT, STATE_ACCEPTED)
 FIELDS = {'workId', 'state', 'lineage', 'prevState', 'prevLineage', 'updated_at'}
 MAX_RECORDS = 5000
+
+
+@dataclass(frozen=True)
+class QuizReview:
+    blocked: str = ''
+    previous: dict | None = None
+    draft_only: bool = False
+    unknown: bool = False
 
 
 def quiz_key(account, uid, course, clazz):
@@ -96,12 +103,8 @@ class QuizAttemptStore:
     def _now():
         return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
-    def begin(self, course, work, lineage, *, redo=False):
-        """Atomically make this attempt the recorded intent.
-
-        An unresolved attempt blocks every run. Only an explicit redo in the
-        same worker can replace an acceptance from the same run.
-        """
+    def begin(self, course, work, lineage, *, redo=False, previous=None):
+        """写入前在锁内复核。人工授权只对弹窗当时的未决记录有效。"""
         if not str(work or '') or not str(lineage or ''):
             raise ValueError('章节测验身份不完整，不能记录或复核提交。')
         work, lineage = str(work)[:256], str(lineage)[:256]
@@ -109,6 +112,13 @@ class QuizAttemptStore:
         with file_lock(path):
             rows = self.read(course)
             row = rows.get(work)
+            if previous is not None:
+                if redo or row != previous or row['state'] != STATE_INTENT or row['lineage'] == lineage:
+                    return False
+                # 保留更早的接受凭据，暂存或本次写入失败也不能解除防重。
+                rows[work] = dict(row, lineage=lineage, updated_at=self._now())
+                self._write(path, rows)
+                return True
             if redo and (row is None or row['state'] != STATE_ACCEPTED or row['lineage'] != lineage):
                 return False
             if row is not None and (row['state'] == STATE_INTENT or (row['lineage'] == lineage and not redo)):
@@ -159,42 +169,55 @@ class QuizAttemptStore:
 class QuizGuard:
     """Consulted by the platform adapter around the chapter-quiz POST."""
 
-    def __init__(self, store, lineage, channel=None):
+    def __init__(self, store, lineage, channel=None, *, allow_recovery=False, account_label=''):
         self.store, self.channel = store, channel
         self.lineage = lineage
+        self.allow_recovery = allow_recovery
+        self.account_label = account_label
 
     def log(self, message, level='WARNING'):
         if self.channel is not None:
             self.channel.send('log', level=level, message=str(message)[:4000])
 
-    def unresolved(self, course, work):
-        """Blocking reason for an earlier attempt, or '' to allow the POST."""
+    def review(self, course, work, chapter, count, *, submit):
+        """可作答页面只用于展示核对范围，不能证明上次交卷失败。"""
         if not work or len(work) > 256:
-            return '章节测验身份不完整，无法核验上次提交结果；本轮不提交，请人工核验。'
+            return QuizReview('章节测验身份不完整，无法核验上次提交结果；本轮不提交，请人工核验。')
         try:
             row = self.store.read(course).get(work)
         except ValueError as exc:
-            return str(exc)
+            return QuizReview(str(exc))
         if row is None:
-            return ''
+            return QuizReview()
         if row['state'] == STATE_INTENT:
-            return '上次章节测验提交结果未知（停止或响应丢失时可能已送达平台）；未决记录会一直阻止重交，请在平台人工核验。'
+            if self.allow_recovery and self.channel is not None and row['lineage'] != self.lineage and chapter:
+                choices = [dict(label='暂不处理', value='skip'),
+                           dict(label='已核对未交卷，补全并暂存', value='draft')]
+                if submit:
+                    choices.append(dict(label='已核对未交卷，补全并提交一次', value='submit'))
+                answer = self.channel.ask(
+                    f"{self.account_label} · 《{course['title']}》\n{chapter}（{count} 题）\n"
+                    "上次交卷结果未知。请先在学习通核对，已交卷或无法确认时选「暂不处理」。\n"
+                    "重新补全会按当前设置覆盖平台草稿。交卷可能消耗一次作答机会。",
+                    kind='choice', choices=choices)
+                if answer == 'draft' or (submit and answer == 'submit'):
+                    return QuizReview(previous=row, draft_only=answer == 'draft')
+            return QuizReview('测验交卷结果未知，已暂停补全。请在学习通核对，确认未交卷后重新开始任务。', unknown=True)
         if row['lineage'] == self.lineage:
-            return '该章节测验在停止前已被平台接受（成功响应与记录之间被停止），续跑不重复提交，请在平台核验成绩。'
-        return ''
+            return QuizReview('平台已接受本次测验，续跑不重复提交。请在学习通核验成绩。')
+        return QuizReview()
 
-    def start(self, course, work, *, redo):
-        """Atomically record this attempt; refuse when it may not be sent.
-
-        The adapter sets ``redo`` only inside its configured low-score retry loop.
-        """
+    def start(self, course, work, *, redo, previous=None):
+        """区分同轮低分重做和用户核对后的一次写入。"""
         if not work or len(work) > 256:
             raise ValueError('章节测验身份不完整，未提交；请重新读取课程。')
         if not self.lineage:
             raise ValueError('缺少本次运行的来源标识，未提交；请重新开始任务。')
         try:
-            created = self.store.begin(course, work, self.lineage, redo=redo)
-        except (OSError, ValueError) as exc:
+            created = self.store.begin(course, work, self.lineage, redo=redo, previous=previous)
+        except OSError:
+            raise ValueError('无法写入测验记录，本次未发送。请检查磁盘空间和目录权限。') from None
+        except ValueError as exc:
             raise ValueError(f'无法记录本次提交意图，未提交：{exc}') from None
         if not created:
             raise ValueError('该章节测验已有提交记录或缺少可重做的回执；请先在平台核验。')

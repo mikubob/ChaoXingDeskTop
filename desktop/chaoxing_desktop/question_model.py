@@ -9,6 +9,7 @@ from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt, QSortFilterProxy
 ROLE = int(Qt.ItemDataRole.UserRole) + 1
 STAGES = dict(waiting='等待查询', searching='查询中', manual='等待人工', resolved='已采用',
               rejected='候选被拒绝', pending='待处理', error='服务失败')
+RETRYABLE_STAGES = frozenset(('pending', 'rejected', 'error', 'manual'))
 SOURCES = dict(cache='本轮缓存', ai='AI', manual='人工', random='随机')
 SOURCES.update({spec.id: spec.title for spec in PROVIDERS})
 STRINGS = ('id', 'run_id', 'task_id', 'work_id', 'question_id', 'attempt', 'title', 'options',
@@ -130,6 +131,25 @@ class QuestionModel(QAbstractListModel):
     def row_index(self, record_id):
         absolute = self.indices.get(record_id)
         return absolute - self._offset if absolute is not None else None
+
+    def remove_matching(self, predicate):
+        """按条件移除记录并同步统计与索引，供原位重试替换旧测验结果使用。"""
+        removed_ids = [row['id'] for row in self.rows if predicate(row)]
+        if not removed_ids:
+            return []
+        self.beginResetModel()
+        kept = []
+        for row in self.rows:
+            if predicate(row):
+                self.account(row, -1)
+                self.characters -= self.sizes.pop(row['id'], 0)
+            else:
+                kept.append(row)
+        self.rows = kept
+        self._offset = 0
+        self.indices = {row['id']: i for i, row in enumerate(self.rows)}
+        self.endResetModel()
+        return removed_ids
 
 
 class QuestionFilter(QSortFilterProxyModel):

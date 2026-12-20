@@ -16,7 +16,7 @@ from .image_cache import clear_stale_image_cache
 
 # Deliberately exclude event handlers and internal methods from RPC.
 COMMANDS = frozenset("""
-setValue save close saveAndClose discardAndClose cancelClose loadDemo fetchCourses startTasks resumeTasks
+setValue save close saveAndClose discardAndClose cancelClose loadDemo fetchCourses startTasks resumeTasks retryQuestions
 confirmStartTasks cancelStartTasks pause stop browserLogin cancelBrowserLogin
 addAccount switchAccount renameAccount removeAccount searchCourses selectCourse
 selectVisible toggleProvider moveProvider checkAi checkBank offlineCheck

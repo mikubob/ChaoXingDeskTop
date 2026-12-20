@@ -104,20 +104,36 @@ class ChoiceMatch:
 
 
 def match_part(part, pairs, fuzzy, threshold, margin):
+    raw = part.strip()
     # Exact option content outranks a letter interpretation (e.g. option text B).
-    exact = [(k, t) for k, t in pairs if t.strip() == part.strip()]
+    exact = [(k, t) for k, t in pairs if t.strip() == raw]
     if exact:
         return ChoiceMatch(exact, 'exact') if len(exact) == 1 else None
-    label = re.fullmatch(r'\(?([A-Za-z])\)?', part.strip())
-    part = re.sub(r'^\s*[A-Za-z][.、．:：\s]+', '', part).strip()
-    formatted = [(k, t) for k, t in pairs if canonical(t) == canonical(part) and signature(t) == signature(part)]
-    if formatted:
-        return ChoiceMatch(formatted, 'formatted') if len(formatted) == 1 else None
-    if label:
-        found = [(k, t) for k, t in pairs if k == label[1].upper()]
+    # 兼容独立编号（如 A、A.、(A)）及无空格编号前缀（如 A对、A选项文本）；
+    # 独立编号排在 formatted 文本匹配之后，避免选项原文为 "b" / "B." 时误按编号命中。
+    prefixed = re.fullmatch(r'[（(]?([A-Za-z])[)）]?(?:[.、．:：)）\s]*(.*))?', raw)
+    bare_letter = None
+    if prefixed:
+        letter, rest = prefixed[1].upper(), (prefixed[2] or '').strip()
+        if not rest:
+            bare_letter = letter
+        else:
+            exact_labeled = [
+                (k, t) for k, t in pairs
+                if k == letter and canonical(t) == canonical(rest) and signature(t) == signature(rest)
+            ]
+            if len(exact_labeled) == 1:
+                return ChoiceMatch(exact_labeled, 'formatted')
+    part = re.sub(r'^\s*[（(]?[A-Za-z][)）]?[.、．:：)）\s]+', '', raw).strip()
+    if part:
+        formatted = [(k, t) for k, t in pairs if canonical(t) == canonical(part) and signature(t) == signature(part)]
+        if formatted:
+            return ChoiceMatch(formatted, 'formatted') if len(formatted) == 1 else None
+    if bare_letter:
+        found = [(k, t) for k, t in pairs if k == bare_letter]
         if len(found) == 1:
             return ChoiceMatch(found, 'letter')
-    if not fuzzy:
+    if not part or not fuzzy:
         return None
     ranked = sorted(((similarity(part, text), key, text) for key, text in pairs), reverse=True)
     if not ranked or ranked[0][0] < threshold:
@@ -152,10 +168,15 @@ def match_choices(answer, pairs, kind, fuzzy=True, threshold=.92, margin=.08):
             merged = match_part(''.join(fragments), pairs, False, threshold, margin)
             if merged and merged.mode != 'letter':
                 return merged
-    parts = [body] if kind == 'single' else [p.strip() for p in re.split(r'[\n#|;；]', body) if p.strip()]
-    if kind == 'multiple' and len(parts) == 1:
-        # Only split alternative delimiters when the whole answer isn't an option.
-        parts = [p.strip() for p in re.split(r'[,，、]', body) if p.strip()]
+    if kind == 'single':
+        parts = [body]
+    else:
+        # 优先仅按换行分段，避免把含分号或井号的完整多选选项误拆开。
+        lines = [p.strip() for p in body.splitlines() if p.strip()]
+        parts = lines if len(lines) > 1 else [p.strip() for p in re.split(r'[#|;；]', body) if p.strip()]
+        if len(parts) == 1:
+            # Only split alternative delimiters when the whole answer isn't an option.
+            parts = [p.strip() for p in re.split(r'[,，、]', body) if p.strip()]
     found, modes, scores = [], [], []
     for part in parts:
         match = match_part(part, pairs, fuzzy, threshold, margin)

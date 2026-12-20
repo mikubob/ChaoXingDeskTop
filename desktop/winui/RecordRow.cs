@@ -14,6 +14,9 @@ public sealed class RecordRow : INotifyPropertyChanged
     public string Subtitle { get; private set; }
     public string Status { get; private set; }
     public bool Selected { get; private set; }
+    public bool RetrySelectable { get; private set; }
+    public Visibility RetrySelectableVisibility => RetrySelectable ? Visibility.Visible : Visibility.Collapsed;
+    public string RetryAutomationName => "选择重试：" + Title;
     public double Progress { get; private set; }
     public Visibility ProgressVisibility { get; private set; }
     public SolidColorBrush Background { get; private set; }
@@ -21,13 +24,30 @@ public sealed class RecordRow : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     public string Identity => Data["id"]?.ToString() ?? string.Join("/", new[] { "courseId", "clazzId", "cpi" }.Select(k => J.S(Data, k)));
 
+    internal static bool IsRetryableQuestion(JsonNode data) =>
+        J.S(data, "stage") is "pending" or "rejected" or "error" or "manual";
+
+    public void SetSelected(bool value)
+    {
+        bool next = RetrySelectable && value;
+        if (Selected == next) return;
+        Selected = next;
+        Changed(nameof(Selected));
+    }
+
     public void UpdateFrom(RecordRow next)
     {
         // Preserve the item and its native ProgressBar between media ticks.
         Data = next.Data;
-        if (Title != next.Title) { Title = next.Title; Changed(nameof(Title)); }
+        if (Title != next.Title) { Title = next.Title; Changed(nameof(Title)); Changed(nameof(RetryAutomationName)); }
         if (Subtitle != next.Subtitle) { Subtitle = next.Subtitle; Changed(nameof(Subtitle)); }
         if (Status != next.Status) { Status = next.Status; Changed(nameof(Status)); }
+        if (RetrySelectable != next.RetrySelectable)
+        {
+            RetrySelectable = next.RetrySelectable;
+            Changed(nameof(RetrySelectable));
+            Changed(nameof(RetrySelectableVisibility));
+        }
         if (Selected != next.Selected) { Selected = next.Selected; Changed(nameof(Selected)); }
         if (Progress != next.Progress) { Progress = next.Progress; Changed(nameof(Progress)); }
         if (ProgressVisibility != next.ProgressVisibility) { ProgressVisibility = next.ProgressVisibility; Changed(nameof(ProgressVisibility)); }
@@ -36,19 +56,29 @@ public sealed class RecordRow : INotifyPropertyChanged
     }
 
     private void Changed(string property) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(property));
-    public RecordRow(JsonNode data, bool course = false, bool ids = false, bool question = false, bool taskCourse = false)
+    public RecordRow(JsonNode data, bool course = false, bool ids = false, bool question = false, bool taskCourse = false, bool selected = false)
     {
         Data = data;
         Title = J.S(data, "title", J.S(data, "question"));
-        Selected = J.B(data, "selected");
-        StatusForeground = (SolidColorBrush)Application.Current.Resources[J.S(data, "status") switch
-        {
-            "success" => "SuccessBrush",
-            "failed" => "ErrorBrush",
-            "pending" or "processed" or "retry" or "stopped" => "WarningBrush",
-            "waiting" or "skipped" => "MutedBrush",
-            _ => "AccentBrush",
-        }];
+        RetrySelectable = question && IsRetryableQuestion(data);
+        Selected = question ? RetrySelectable && selected : J.B(data, "selected");
+        string brushKey = question
+            ? J.S(data, "stage") switch
+            {
+                "resolved" => "SuccessBrush",
+                "error" or "rejected" => "ErrorBrush",
+                "pending" or "manual" => "WarningBrush",
+                _ => "AccentBrush",
+            }
+            : J.S(data, "status") switch
+            {
+                "success" => "SuccessBrush",
+                "failed" => "ErrorBrush",
+                "pending" or "processed" or "retry" or "stopped" => "WarningBrush",
+                "waiting" or "skipped" => "MutedBrush",
+                _ => "AccentBrush",
+            };
+        StatusForeground = (SolidColorBrush)Application.Current.Resources[brushKey];
         Background = (SolidColorBrush)Application.Current.Resources[Selected ? "CourseSelectionBrush" : "SurfaceBrush"];
         var progress = data[course || taskCourse ? "progress" : "media"];
         ProgressVisibility = progress?[course || taskCourse ? "total" : "duration"] != null ? Visibility.Visible : Visibility.Collapsed;

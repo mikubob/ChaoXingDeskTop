@@ -38,6 +38,10 @@ public sealed partial class MainWindow
     private int questionsTabIndex = 1;
     private string questionTask = "";
     private bool syncingQuestionSearch;
+    private readonly HashSet<string> selectedQuestionIds = new();
+    private StackPanel? questionRetryBar;
+    private Button? selectAllRetryButton;
+    private Button? retrySelectedButton;
     private ContentDialog? recordDialog;
     // Bumped on every scope reset. A detail RPC that was in flight when the
     // reset arrived belongs to the discarded scope and must not open after it.
@@ -326,7 +330,19 @@ public sealed partial class MainWindow
                 UpdateQuestionScope();
                 await ApplyQuestionFilter();
             };
-            tools = Row(search, pending, scope, clear);
+            var selectAll = Button("全选未通过", () => { ToggleAllRetryableQuestions(); return Task.CompletedTask; });
+            selectAll.Name = "QuestionRetrySelectAll";
+            var retrySelected = Button("重试所选题目", async () => await RetrySelectedQuestionsAsync());
+            retrySelected.Name = "QuestionRetrySelected";
+            retrySelected.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            ToolTipService.SetToolTip(retrySelected, "重新执行所选失败或待处理题目所属的测验任务点");
+            selectAllRetryButton = selectAll;
+            retrySelectedButton = retrySelected;
+            questionRetryBar = Row(selectAll, retrySelected);
+            questionRetryBar.Name = "QuestionRetryBar";
+            questionRetryBar.Visibility = Visibility.Collapsed;
+            refreshers.Add(UpdateQuestionRetryBar);
+            tools = Column(Row(search, pending, scope, clear), questionRetryBar);
         }
         else
         {
@@ -485,6 +501,8 @@ public sealed partial class MainWindow
             }
             questionTask = "";
             UpdateQuestionScope();
+            selectedQuestionIds.Clear();
+            UpdateQuestionRetryBar();
         }
         finally { resettingFilters = false; }
         recordDialog?.Hide();
@@ -616,7 +634,70 @@ public sealed partial class MainWindow
             RefreshTaskCourses(list);
             return;
         }
-        SyncRows(name, list, J.A(backend.State[name]).Select(n => new RecordRow(n, question: name == "questions")));
+        if (name == "questions")
+        {
+            var items = J.A(backend.State[name]).ToArray();
+            var retryable = new HashSet<string>(items.Where(RecordRow.IsRetryableQuestion).Select(n => J.S(n, "id")));
+            selectedQuestionIds.IntersectWith(retryable);
+            SyncRows(name, list, items.Select(n => new RecordRow(n, question: true, selected: selectedQuestionIds.Contains(J.S(n, "id")))));
+            UpdateQuestionRetryBar();
+            return;
+        }
+        SyncRows(name, list, J.A(backend.State[name]).Select(n => new RecordRow(n, question: false)));
+    }
+
+    private void QuestionChecked(object sender, RoutedEventArgs e)
+    {
+        if (refreshing || sender is not CheckBox { Tag: RecordRow row } check) return;
+        string id = J.S(row.Data, "id");
+        if (string.IsNullOrEmpty(id) || !row.RetrySelectable) return;
+        bool isChecked = check.IsChecked == true;
+        if (isChecked) selectedQuestionIds.Add(id);
+        else selectedQuestionIds.Remove(id);
+        row.SetSelected(isChecked);
+        UpdateQuestionRetryBar();
+    }
+
+    private void ToggleAllRetryableQuestions()
+    {
+        if (!rowCollections.TryGetValue("questions", out var rows)) return;
+        var retryable = rows.Where(r => r.RetrySelectable).ToArray();
+        if (retryable.Length == 0) return;
+        bool selectAll = retryable.Any(r => !selectedQuestionIds.Contains(J.S(r.Data, "id")));
+        foreach (var row in retryable)
+        {
+            string id = J.S(row.Data, "id");
+            if (selectAll) selectedQuestionIds.Add(id);
+            else selectedQuestionIds.Remove(id);
+            row.SetSelected(selectAll);
+        }
+        UpdateQuestionRetryBar();
+    }
+
+    private void UpdateQuestionRetryBar()
+    {
+        if (questionRetryBar == null || selectAllRetryButton == null || retrySelectedButton == null) return;
+        int retryableCount = 0;
+        if (rowCollections.TryGetValue("questions", out var rows))
+            retryableCount = rows.Count(r => r.RetrySelectable);
+        questionRetryBar.Visibility = retryableCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        int selectedCount = selectedQuestionIds.Count;
+        bool allSelected = retryableCount > 0 && selectedCount >= retryableCount;
+        selectAllRetryButton.Content = allSelected ? "取消全选" : $"全选未通过（{retryableCount}）";
+        selectAllRetryButton.IsEnabled = !Busy && retryableCount > 0;
+        retrySelectedButton.Content = selectedCount > 0 ? $"重试所选题目（{selectedCount}）" : "重试所选题目";
+        retrySelectedButton.IsEnabled = !Busy && selectedCount > 0;
+    }
+
+    private async Task RetrySelectedQuestionsAsync(string[]? explicitIds = null)
+    {
+        if (Busy) return;
+        var ids = (explicitIds ?? selectedQuestionIds.ToArray()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToArray();
+        if (ids.Length == 0) return;
+        var payload = new JsonArray();
+        foreach (var id in ids) payload.Add(JsonValue.Create(id));
+        // 保持勾选状态直至后台确认移除旧测验记录（取消确认弹窗或校验失败时不丢选态）。
+        await Call("retryQuestions", payload);
     }
     private void SyncRows(string name, ListView list, IEnumerable<RecordRow> incoming)
     {
@@ -639,8 +720,19 @@ public sealed partial class MainWindow
         if (kind is "tasks" or "attention")
         {
             var chapter = Dialog(J.S(row, "title"), ReadOnlyBody(ChapterDetailText(row)));
+            bool canRetryAttentionQuestion = kind == "attention" && J.S(row, "kind") == "题目" && J.S(row, "id").Length > 0;
+            if (canRetryAttentionQuestion)
+            {
+                chapter.PrimaryButtonText = "重试此题测验";
+                chapter.IsPrimaryButtonEnabled = !Busy;
+            }
             recordDialog = chapter;
-            try { await ShowModal(chapter, stillWanted: () => generation == resetGeneration); }
+            try
+            {
+                if (await ShowModal(chapter, stillWanted: () => generation == resetGeneration) == ContentDialogResult.Primary
+                    && canRetryAttentionQuestion)
+                    await RetrySelectedQuestionsAsync([J.S(row, "id")]);
+            }
             finally { if (ReferenceEquals(recordDialog, chapter)) recordDialog = null; }
             return;
         }
@@ -684,6 +776,11 @@ public sealed partial class MainWindow
         var dialog = Dialog(kind == "questions" ? "逐题详情" : string.IsNullOrWhiteSpace(title) ? "记录详情" : title, detailBody);
         if (kind == "questions")
         {
+            if (RecordRow.IsRetryableQuestion(record))
+            {
+                dialog.PrimaryButtonText = "重试此题测验";
+                dialog.IsPrimaryButtonEnabled = !Busy;
+            }
             dialog.SecondaryButtonText = "复制详情";
             dialog.SecondaryButtonClick += (_, args) =>
             {
@@ -710,7 +807,12 @@ public sealed partial class MainWindow
             // Also covers the case where the dialog had to queue behind another
             // modal and the reset arrived during that wait.
             if (await ShowModal(dialog, stillWanted: () => generation == resetGeneration) == ContentDialogResult.Primary)
-                await Call("openDraftCopy", kind == "discussions" ? "discussion" : "activity", J.S(row, "id"));
+            {
+                if (kind == "questions")
+                    await RetrySelectedQuestionsAsync([J.S(row, "id")]);
+                else
+                    await Call("openDraftCopy", kind == "discussions" ? "discussion" : "activity", J.S(row, "id"));
+            }
         }
         finally { if (ReferenceEquals(recordDialog, dialog)) recordDialog = null; }
     }

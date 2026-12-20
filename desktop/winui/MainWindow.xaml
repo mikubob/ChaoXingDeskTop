@@ -53,11 +53,12 @@
    </DataTemplate>
    <DataTemplate x:Key="QuestionTemplate" x:DataType="local:RecordRow">
     <Grid Padding="10" RowSpacing="5" ColumnSpacing="12" HorizontalAlignment="Stretch">
-     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-     <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
-     <TextBlock Grid.Column="1" Text="{x:Bind Status, Mode=OneWay}" Foreground="{x:Bind StatusForeground, Mode=OneWay}" VerticalAlignment="Center"/>
-     <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{x:Bind Subtitle, Mode=OneWay}" Foreground="{ThemeResource MutedBrush}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+     <CheckBox Grid.RowSpan="2" Width="28" MinWidth="0" Padding="0" Margin="0,0,4,0" VerticalAlignment="Center" Visibility="{x:Bind RetrySelectableVisibility, Mode=OneWay}" IsChecked="{x:Bind Selected, Mode=OneWay}" Click="QuestionChecked" Tag="{x:Bind}" AutomationProperties.Name="{x:Bind RetryAutomationName, Mode=OneWay}"/>
+     <TextBlock Grid.Column="1" Text="{x:Bind Title, Mode=OneWay}" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+     <TextBlock Grid.Column="2" Text="{x:Bind Status, Mode=OneWay}" Foreground="{x:Bind StatusForeground, Mode=OneWay}" VerticalAlignment="Center"/>
+     <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{x:Bind Subtitle, Mode=OneWay}" Foreground="{ThemeResource MutedBrush}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
     </Grid>
    </DataTemplate>
    <DataTemplate x:Key="TaskCourseTemplate" x:DataType="local:RecordRow">

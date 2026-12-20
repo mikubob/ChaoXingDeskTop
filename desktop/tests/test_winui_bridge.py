@@ -36,6 +36,12 @@ class WinUIBridgeTests(unittest.TestCase):
                 backend.on_event(dict(type='tasks', tasks=tasks))
                 for task, status in zip(tasks, ['success'] * 6 + ['pending'] + ['blocked'] * 126):
                     backend.on_event(dict(type='task', id=task['id'], status=status))
+                issue = '测验交卷结果未知，请先在学习通核对。'
+                event = dict(type='task', id='6', status='pending', quiz_issue=dict(reason=issue, unknown=True))
+                self.assertTrue(Controller._valid_event(event))
+                self.assertFalse(Controller._valid_event(dict(event, quiz_issue='invalid')))
+                backend.on_event(event)
+                backend.on_event(dict(type='task', id='6', status='pending'))
                 event = dict(type='done', success=6, pending=1, skipped=0, failed=0, blocked=126)
                 self.assertTrue(Controller._valid_event(event))
                 backend.on_event(event)
@@ -46,6 +52,8 @@ class WinUIBridgeTests(unittest.TestCase):
                 self.assertEqual(data['summary']['progress'], 5)
                 self.assertEqual(data['summary']['pending'], 1)
                 self.assertEqual(len(data['attention']), 1)
+                self.assertEqual(data['attention'][0]['reason'], issue)
+                self.assertEqual(data['attention'][0]['bucket'], 'unknown')
                 self.assertIn('等待前章完成 126 章', backend.message)
                 backend.account_store.add('fixture')
                 cookie = backend.cookie_path()

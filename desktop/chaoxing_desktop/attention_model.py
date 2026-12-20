@@ -19,9 +19,12 @@ def chapter_issue(task):
     if status not in ACTIONS:
         return None
     evidence = '\n最近核验：' + task['checked_at'] + '\n' + task['evidence'] if task.get('checked_at') else ''
+    issue = task.get('quiz_issue') if status == 'pending' else None
+    action = issue['reason'] if issue else ACTIONS[status]
+    bucket = 'platform' if status in ('processed', 'pending') else 'failed'
     return dict(id=task['id'], task=task['id'], kind='章节', title=task['title'], course=task['course'],
-                status=STATUS[status], reason=ACTIONS[status] + evidence, next=ACTIONS[status],
-                bucket='platform' if status in ('processed', 'pending') else 'failed')
+                status=STATUS[status], reason=action + evidence, next=action,
+                bucket='unknown' if issue and issue['unknown'] else bucket)
 
 
 def record_issue(kind, record):

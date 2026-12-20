@@ -12,10 +12,13 @@ def source_files(desktop: Path):
         "scripts/retired-runtime-0.4.2.txt",
         "scripts/retired-runtime-0.6.5.txt",
         "tests/test_ai_resilience.py",
+        "tests/test_completion_decode.py",
         "tests/test_course_scheduling.py",
         "tests/test_decode_choices.py",
         "tests/test_formula_images.py",
         "tests/test_ordered_chapters.py",
+        "tests/test_quiz_recovery.py",
+        "tests/test_retry_and_matching.py",
         "tests/test_winui_bridge.py",
         # SVG 是应用图标源文件，ICO 供 WinUI 和冻结后台构建使用。
         "assets/app.svg", "assets/app.ico",

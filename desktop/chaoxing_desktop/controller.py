@@ -183,6 +183,12 @@ class Controller(QObject):
                         for k in ('requests', 'limit', 'known', 'unknown', 'tokens'))
                     and event['known'] + event['unknown'] == event['requests'])
         if kind == "task":
+            if "quiz_issue" in event:
+                issue = event["quiz_issue"]
+                if not (isinstance(issue, dict) and set(issue) == {"reason", "unknown"}
+                        and isinstance(issue["reason"], str) and 0 < len(issue["reason"]) <= 512
+                        and isinstance(issue["unknown"], bool)):
+                    return False
             return isinstance(event.get("id"), str) and isinstance(event.get("status"), str)
         if kind == "done":
             counts = ("success", "pending", "failed", "skipped")

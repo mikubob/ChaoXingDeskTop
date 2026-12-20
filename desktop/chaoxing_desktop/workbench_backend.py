@@ -132,6 +132,8 @@ class WorkbenchBackend(QObject):
         self._draft_input_errors = {}
         self._draft_sources_uncertain = False
         self._run_completed = False
+        self._retry_in_place = False
+        self._retry_pending_scopes = None
         # Session continuation (#5): the exact identity and scope of a run the
         # user explicitly stopped, kept only for this app session. It survives
         # a continuation being in flight, so a later stop cannot widen it.
@@ -1072,7 +1074,7 @@ class WorkbenchBackend(QObject):
     def begin(self, action, demo=False, selected=None, topic=''):
         self._begin(action, demo, selected, topic)
 
-    def _begin(self, action, demo=False, selected=None, topic='', resume=None, *, saved_session=False):
+    def _begin(self, action, demo=False, selected=None, topic='', resume=None, retry_scope=None, *, saved_session=False):
         if self.busy:
             raise ValueError("请先停止当前任务。")
         if resume is not None:
@@ -1143,35 +1145,46 @@ class WorkbenchBackend(QObject):
             self.courses, self.selected = [], set()
             self.demo_mode = demo
             self.coursesChanged.emit()
+        in_place_retry = action == 'run' and retry_scope is not None
         if action == "run":
             self._run_completed = False
-            self._attention_model.clear()
-            self._task_model.reset([])
-            self._job_scope.clear()
-            self._question_model.clear()
-            self._discussion_model.clear()
-            self._activity_model.clear()
-            self.reset_question_filters()
+            self._retry_in_place = in_place_retry
+            if not in_place_retry:
+                self._attention_model.clear()
+                self._task_model.reset([])
+                self._job_scope.clear()
+                self._question_model.clear()
+                self._discussion_model.clear()
+                self._activity_model.clear()
+                self.reset_question_filters()
+                self._launch_points.clear()
             self.pageRequested.emit(4)
-            self._launch_points.clear()
             # Freeze the launch identity and selection now: a stop during
             # login/preparation still has to know the original account, courses
             # and full class context, even before any task list was received.
-            self._run_launch = dict(
-                account=self.operation_account,
-                uid=(self.account_store.get(self.operation_account)['uid']
-                     if self.operation_account and self.account_store else ''),
-                identity=self.identity() if not demo else None,
-                lineage=resume['lineage'] if resume else uuid.uuid4().hex,
-                tasks=resume['tasks'] if resume else [],
-                selection=[list(key) for key in (selected or [])],
-                courses=[dict(courseId=str(c.get('courseId', '')), clazzId=str(c.get('clazzId', '')),
-                              cpi=str(c.get('cpi', '')), title=c.get('title', ''))
-                         for c in self.courses if course_key(c) in
-                         {(str(k[0]), str(k[1])) for k in (selected or [])}])
-        self.mode = "离线演示 · 示例数据" if demo else "检查 AI 连接" if action == "check_ai" else "正在连接超星"
-        self.notify("正在读取课程…" if action == "courses" else "正在检查 AI 连接…" if action == "check_ai" else "正在准备任务…")
+            if not in_place_retry:
+                self._run_launch = dict(
+                    account=self.operation_account,
+                    uid=(self.account_store.get(self.operation_account)['uid']
+                         if self.operation_account and self.account_store else ''),
+                    identity=self.identity() if not demo else None,
+                    lineage=resume['lineage'] if resume else uuid.uuid4().hex,
+                    tasks=resume['tasks'] if resume else [],
+                    selection=[list(key) for key in (selected or [])],
+                    courses=[dict(courseId=str(c.get('courseId', '')), clazzId=str(c.get('clazzId', '')),
+                                  cpi=str(c.get('cpi', '')), title=c.get('title', ''))
+                             for c in self.courses if course_key(c) in
+                             {(str(k[0]), str(k[1])) for k in (selected or [])}])
+        self.mode = ("离线演示 · 重试题目" if demo and in_place_retry else
+                     "正在重试所选题目" if in_place_retry else
+                     "离线演示 · 示例数据" if demo else
+                     "检查 AI 连接" if action == "check_ai" else "正在连接超星")
+        self.notify("正在读取课程…" if action == "courses" else
+                    "正在检查 AI 连接…" if action == "check_ai" else
+                    "正在重试所选失败题目所属测验…" if in_place_retry else "正在准备任务…")
         command = dict(action=action, demo=demo, config=payload, selected=selected or [], data_dir=str(data_dir()))
+        if retry_scope is not None:
+            command['retry_scope'] = retry_scope
         if action == 'discussion_preview':
             command['topic'] = topic
             self.mode = '讨论预览 · 请求已配置 AI 服务'
@@ -1193,13 +1206,14 @@ class WorkbenchBackend(QObject):
                                      account=resume.get('account', ''),
                                      uid=resume.get('uid', ''))
         if action == 'run':
-            command['lineage'] = self._run_launch['lineage']
+            command['lineage'] = (self._run_launch['lineage'] if self._run_launch and not in_place_retry
+                                  else uuid.uuid4().hex)
         # QProcess.start() is asynchronous: a failed start, a failed login or a
         # failed course read arrives later. The previous continuation therefore
         # only moves to `_resume_inflight`; it is dropped once this run really
         # publishes verified tasks, and restored if the launch fails first.
         previous, exit_code = self._resume, self._controller_exit
-        if action == 'run':
+        if action == 'run' and not in_place_retry:
             self._controller_exit = None
             self._resume_inflight = self._resume if resume else None
             self._resume = None
@@ -1207,9 +1221,15 @@ class WorkbenchBackend(QObject):
             self.controller.start(command)
         except Exception:
             if action == 'run':
-                self._resume, self._controller_exit = previous, exit_code
-                self._resume_inflight = None
+                self._retry_in_place = False
+                self._retry_pending_scopes = None
+                if not in_place_retry:
+                    self._resume, self._controller_exit = previous, exit_code
+                    self._resume_inflight = None
             raise
+        if in_place_retry:
+            # 等后台校验会话并发出 tasks 后再移除旧测验记录，避免启动失败时丢失待重试项。
+            self._retry_pending_scopes = {t['taskId']: set(t['workIds']) for t in retry_scope['targets']}
         if action == 'run':
             self._history_account = 'offline-demo' if demo else self.operation_account
             self._history_run = self.controller.run_id
@@ -1449,8 +1469,83 @@ class WorkbenchBackend(QObject):
             self.begin("run", self.demo_mode, [list(k) for k in sorted(self.selected)])
         self.execute(start)
 
+    def _resolve_retry_targets(self, record_ids):
+        from .question_model import RETRYABLE_STAGES
+        if not isinstance(record_ids, list) or not record_ids or len(record_ids) > 2000:
+            raise ValueError('请先勾选至少一道处理失败或待处理的题目。')
+        if any(not isinstance(rid, str) or not rid.strip() for rid in record_ids):
+            raise ValueError('所选题目编号无效。')
+        targets = {}
+        matched = 0
+        for rid in dict.fromkeys(record_ids):
+            idx = self._question_model.row_index(rid)
+            if idx is None:
+                continue
+            row = self._question_model.rows[idx]
+            if row.get('stage') not in RETRYABLE_STAGES:
+                continue
+            task_id = str(row.get('task_id') or '').strip()
+            work_id = str(row.get('work_id') or '').strip()
+            if not task_id:
+                continue
+            task_row = None
+            task_idx = self._task_model.indices.get(task_id)
+            if task_idx is not None:
+                task_row = self.tasks[task_idx]
+            point = self._launch_points.get(task_id) or {}
+            cid = str((task_row or {}).get('courseId') or point.get('courseId') or '')
+            clz = str((task_row or {}).get('clazzId') or point.get('clazzId') or '')
+            pid = str((task_row or {}).get('pointId') or point.get('pointId') or '')
+            if not (cid and clz and pid):
+                parts = task_id.split(':')
+                if len(parts) == 4 and all(parts[:3]):
+                    cid, clz, pid = parts[0], parts[1], parts[2]
+            if not (cid and clz and pid):
+                continue
+            matched += 1
+            entry = targets.setdefault(task_id, dict(
+                taskId=task_id, courseId=cid, clazzId=clz, pointId=pid, workIds=[],
+            ))
+            if work_id and work_id not in entry['workIds']:
+                entry['workIds'].append(work_id)
+        if not targets:
+            raise ValueError('所选题目均已采用或无法定位所属章节，请重新选择失败或待处理的题目。')
+        selection = sorted({(t['courseId'], t['clazzId']) for t in targets.values()})
+        return matched, list(targets.values()), [list(k) for k in selection]
+
+    def retryQuestions(self, record_ids):
+        """按所选失败或待处理题目，定向重试其所属测验任务点。"""
+        def run():
+            if self.busy:
+                raise ValueError('请先结束当前操作。')
+            matched, targets, selection = self._resolve_retry_targets(record_ids)
+            validate(self.demo_config() if self.demo_mode else self.config)
+            if not self.demo_mode and self.identity() != self.course_identity:
+                raise ValueError('登录信息已改变，请重新读取课程（包含本机会话文件变化）。')
+            policy = serialize(self.config)
+            writing = not self.demo_mode and self._writes_to_platform()
+            cleaned = tuple(dict.fromkeys(record_ids))
+            if writing and self._approved_policy != policy:
+                self._start_confirmation = ('retry_questions', policy, self.identity(), cleaned)
+                scope = f'重试所选 {matched} 道未通过题目（涉及 {len(targets)} 个章节测验）'
+                self.startConfirmationRequested.emit(
+                    scope + '\n\n' + self.strategySummary
+                )
+                return
+            self._begin('run', self.demo_mode, selection, retry_scope=dict(targets=targets))
+        self.execute(run)
+
     def confirmStartTasks(self):
         pending, self._start_confirmation = self._start_confirmation, None
+        if pending and pending[0] == 'retry_questions':
+            def retry():
+                if (serialize(self.config), self.identity()) != (pending[1], pending[2]):
+                    self.notify('账号或策略已变化，请重新查看摘要后再重试。', 'warning')
+                    return
+                self._approved_policy = pending[1]
+                self.retryQuestions(list(pending[3]))
+            self.execute(retry)
+            return
         if pending and pending[0] == 'resume':
             def start():
                 reason, clickable, needs_confirmation = self.resume_blocker()
@@ -1867,6 +1962,29 @@ class WorkbenchBackend(QObject):
                 self.apply_course_progress(event)
             return
         elif kind == "tasks":
+            if self._retry_in_place:
+                scopes, self._retry_pending_scopes = self._retry_pending_scopes, None
+                if scopes:
+                    removed = self._question_model.remove_matching(
+                        lambda row: row.get('task_id') in scopes and (
+                            not scopes[row['task_id']] or row.get('work_id') in scopes[row['task_id']]
+                        )
+                    )
+                    for rid in removed:
+                        self._attention_model.upsert('题目:' + rid, None)
+                    self._question_revision += 1
+                for t in event["tasks"]:
+                    tid = str(t.get('id', ''))
+                    if tid in self._task_model.indices:
+                        self._task_model.update_status(tid, "waiting")
+                    if tid:
+                        self._launch_points[tid] = dict(
+                            courseId=str(t.get('courseId', '')),
+                            clazzId=str(t.get('clazzId', '')),
+                            pointId=str(t.get('pointId', '')),
+                        )
+                self.notify(f"正在重试 {len(event['tasks'])} 个测验所属章节…")
+                return
             self._attention_model.clear()
             self._task_model.reset([dict(t, status="waiting") for t in event["tasks"]])
             # The retained scope is keyed by course/class/point; without them a
@@ -1880,9 +1998,14 @@ class WorkbenchBackend(QObject):
             self._resume_inflight = None
             self.notify("正在处理章节。本轮进度不表示课程学分完成比例。")
         elif kind == "task":
+            row = self._task_model.indices.get(event['id'])
+            if row is not None:
+                if event['status'] != 'pending':
+                    self.tasks[row].pop('quiz_issue', None)
+                elif event.get('quiz_issue'):
+                    self.tasks[row]['quiz_issue'] = event['quiz_issue']
             if self._task_model.update_status(event["id"], event["status"]) and not self._progress_timer.isActive():
                 self._progress_timer.start()
-            row = self._task_model.indices.get(event['id'])
             if row is not None:
                 self._attention_model.upsert('章节:' + event['id'], chapter_issue(self.tasks[row]))
             if self.operation == 'run' and self._history_run and not self._history_timer.isActive():
@@ -1914,8 +2037,9 @@ class WorkbenchBackend(QObject):
         elif kind == "done":
             self._run_completed = True
             self.outcome = True
-            self.mode = "离线演示 · 示例数据" if event.get("demo") else "任务已结束"
-            text = f"{'演示结束' if event.get('demo') else '任务结束'} · 已完成章节 {event['success']}，待完成章节 {event['pending']}，失败章节 {event['failed']}，跳过章节 {event['skipped']}"
+            prefix = '演示结束' if event.get('demo') else '重试结束' if self._retry_in_place else '任务结束'
+            self.mode = "离线演示 · 示例数据" if event.get("demo") else "重试已结束" if self._retry_in_place else "任务已结束"
+            text = f"{prefix} · 已完成章节 {event['success']}，待完成章节 {event['pending']}，失败章节 {event['failed']}，跳过章节 {event['skipped']}"
             if event.get('blocked'):
                 text += f"，等待前章完成 {event['blocked']} 章"
             self.append_log(text)
@@ -1965,7 +2089,9 @@ class WorkbenchBackend(QObject):
         # buffers before emitting this signal, so `stopping` here means the
         # user's explicit stop really completed (not merely was requested).
         self._controller_exit = code
-        stopped = self.controller.stopping and self.operation == 'run' and not self._run_completed
+        stopped = self.controller.stopping and self.operation == 'run' and not self._run_completed and not self._retry_in_place
+        self._retry_in_place = False
+        self._retry_pending_scopes = None
         inflight, self._resume_inflight = self._resume_inflight, None
         if stopped:
             self._remember_resume()
