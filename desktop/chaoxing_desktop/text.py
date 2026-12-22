@@ -21,8 +21,13 @@ class _Text(HTMLParser):
         if tag == 'br':
             self.parts.append('\n')
         elif tag == 'img':
-            if self.on_image is not None:
-                self.parts.append(self.on_image(dict(attrs).get('src') or ''))
+            url = (dict(attrs).get('src') or '').strip()
+            if url.startswith(('https://', 'http://', '//', 'data:image/')):
+                if self.on_image is not None:
+                    self.parts.append(self.on_image(url))
+            else:
+                # 题干或选项中的 HTML 代码示例（如 <img>、<IMG>、<img src="pic1.gif">）不是真实图片，按原文保留。
+                self.parts.append(self.get_starttag_text())
         elif tag not in self.paired:
             self.parts.append(self.get_starttag_text())
 

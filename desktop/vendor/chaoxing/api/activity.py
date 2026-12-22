@@ -5,6 +5,7 @@ grade generation, or POST retries. Temporary signatures remain in memory.
 """
 from dataclasses import dataclass, field
 import json
+import re
 import time
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -54,6 +55,40 @@ class ActivityContext:
         return self.uid, self.course_id, self.clazz_id, self.namespace, self.activity_id
 
 
+def _parse_limit_int(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[0-9]+', value.strip()):
+        return int(value.strip())
+    raise ValueError
+
+
+def _extract_choice_options(raw):
+    """提取选择题选项：优先使用官方模板渲染的 answer 列表，兼容 options 中附带的 ismust 元数据项。"""
+    raw_options = None
+    if 'options' in raw and raw['options'] is not None:
+        parsed = json.loads(raw['options']) if isinstance(raw['options'], str) else raw['options']
+        if not isinstance(parsed, list):
+            raise ValueError
+        raw_options = [
+            item for item in parsed
+            if not (isinstance(item, dict) and set(item) == {'ismust'})
+        ]
+    answer_list = raw.get('answer')
+    if isinstance(answer_list, list) and answer_list:
+        # 若原始 options 存在额外未适配扩展字段，保留严格校验而不静默忽略。
+        if raw_options is not None:
+            for item in raw_options:
+                if not isinstance(item, dict):
+                    raise ValueError
+                if set(item) - {'name', 'content', 'mycheck'}:
+                    return raw_options
+        return answer_list
+    if raw_options is not None:
+        return raw_options
+    raise ValueError
+
+
 def parse_questions(data):
     """Normalize only fields whose semantics were verified in the web template."""
     rows = data.get('questionlist')
@@ -82,7 +117,7 @@ def parse_questions(data):
             q.update(type='unsupported', reason='图片、附件、分页或条件规则尚未适配。')
         if kind in ('single', 'multiple'):
             try:
-                options = json.loads(raw['options']) if isinstance(raw.get('options'), str) else raw['options']
+                options = _extract_choice_options(raw)
                 if not isinstance(options, list) or not 0 < len(options) <= 100:
                     raise ValueError
                 option_ids = set()
@@ -105,10 +140,12 @@ def parse_questions(data):
                         # Native template applies no count constraint without
                         # answerLimitMap; filled multiple choice still has >=1.
                         q.update(minimum=1, maximum=len(options))
-                    elif (isinstance(limit, dict) and type(limit.get('min')) is int
-                          and type(limit.get('max')) is int
-                          and 0 <= limit['min'] <= limit['max'] <= len(options)):
-                        q.update(minimum=max(1, limit['min']), maximum=limit['max'])
+                    elif isinstance(limit, dict):
+                        lo = _parse_limit_int(limit.get('min'))
+                        hi = _parse_limit_int(limit.get('max'))
+                        if not (0 <= lo <= hi <= len(options) and hi >= 1):
+                            raise ValueError
+                        q.update(minimum=max(1, lo), maximum=hi)
                     else:
                         raise ValueError
             except (ValueError, TypeError, KeyError, AttributeError):

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import functools
+import json
 import random
 import secrets
 import re
@@ -1036,11 +1037,24 @@ class Chaoxing:
             # A dict form cannot represent colliding keys from different
             # questions. Reject the complete affected layouts before adoption.
             owners = {}
+            course_title = str(_course.get('title') or '').strip()
+            chapter_title = str(getattr(context, 'chapter', '') or '').strip()
+            quiz_title = str(questions.get('work_title') or '').strip()
             for q in questions['questions']:
+                if course_title:
+                    q['course_title'] = course_title
+                if chapter_title:
+                    q['chapter_title'] = chapter_title
+                if quiz_title and not q.get('quiz_title'):
+                    q['quiz_title'] = quiz_title
                 if q['type'] == 'completion':
                     q.pop('desktop_completion_parts', None)
                     for field in q.get('completion_fields', []):
                         owners.setdefault(field, []).append(q)
+                elif q['type'] == 'matching':
+                    q.pop('desktop_matching_pairs', None)
+                elif q['type'] in ('reading', 'listening'):
+                    q.pop('desktop_compound_answers', None)
             for group in owners.values():
                 if len(group) > 1:
                     for q in group:
@@ -1063,7 +1077,7 @@ class Chaoxing:
                 if q['type'] == 'completion':
                     for field in q.get('completion_fields', []):
                         q['answerField'][field] = ''
-                if not res:
+                if not res or q.get('unsupported_attachment'):
                     # Desktop keeps unresolved questions empty for review.
                     answer = ""
                     q[f'answerSource{q["id"]}'] = "missing"
@@ -1085,9 +1099,30 @@ class Chaoxing:
                         else:
                             answer = ''
                             logger.warning('填空字段或数量无法核验，保留待处理')
-                    else:
-                        # 其他类型直接使用答案 （目前仅知有简答题，待补充处理）
+                    elif q["type"] == "matching":
+                        layout = q.get("matching_layout") or {}
+                        pairs = q.get("desktop_matching_pairs")
+                        slots = layout.get("slots") or []
+                        if layout.get("supported") and isinstance(pairs, list) and len(pairs) == len(slots) and slots:
+                            answer = json.dumps(pairs, ensure_ascii=False, separators=(",", ":"))
+                        else:
+                            answer = ""
+                            logger.warning("连线题结构或答案无法核验，保留待处理")
+                    elif q["type"] in ("reading", "listening"):
+                        layout = q.get("compound_layout") or {}
+                        payload = q.get("desktop_compound_answers")
+                        items = layout.get("items") or []
+                        if (layout.get("supported") and isinstance(payload, dict)
+                                and items and set(payload) == {it["id"] for it in items}):
+                            answer = json.dumps([payload], ensure_ascii=False, separators=(",", ":"))
+                        else:
+                            answer = ""
+                            logger.warning("复合题结构或答案无法核验，保留待处理")
+                    elif q["type"] == "shortanswer":
                         answer = res
+                    else:
+                        answer = ""
+                        logger.warning("未适配题型（{}）无法安全序列化，保留待处理", q["type"])
 
                     if not answer:  # 检查 answer 是否为空
                         logger.warning("找到答案但答案未能匹配，此题保留待处理")
@@ -1138,6 +1173,7 @@ class Chaoxing:
                     questions[f'answer{q["id"]}'] = q['answerField'][f'answer{q["id"]}']
 
             del questions["questions"]
+            questions.pop("work_title", None)
 
             # 4. 提交
             checkpoint(self)

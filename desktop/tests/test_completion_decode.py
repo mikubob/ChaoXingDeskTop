@@ -15,9 +15,10 @@ sys.path.insert(0, str(ROOT / "vendor" / "chaoxing"))
 
 from api.base import Chaoxing, SessionManager, StudyResult
 from api.decode import _process_question, decode_questions_info
-from chaoxing_desktop.answers import AnswerRouter
+from chaoxing_desktop.answers import AIClient, AnswerRouter
 from chaoxing_desktop.config import defaults, to_payload
 from chaoxing_desktop.worker import Channel
+import requests
 
 
 def _make_channel():
@@ -187,6 +188,191 @@ class CompletionDecodeTest(unittest.TestCase):
                 self.assertTrue(q["completion_layout"]["reason"])
                 self.assertIsNone(q["blank_count"])
                 self.assertEqual(q["completion_fields"], [])
+
+    def test_quiz_context_paragraph_spacing_and_short_term_completion(self):
+        html = """
+        <h3>China's Story - Notes</h3>
+        <form id="form1" method="post">
+          <h3 class="newTestType">一. 填空题（共2题）</h3>
+          <div class="singleQuesId" data="216054173">
+            <div class="TiMu newTiMu" data="2">
+              <div class="Zy_TItle">
+                <span class="newZy_TItle">【填空题】</span>
+                <p>Mobile Devices - Translating A - Task 1</p>
+                <p>Complete the parameters in English.</p>
+              </div>
+              <ul class="Zy_ulTk">
+                <textarea id="answerEditor2160541731" name="answerEditor2160541731"></textarea>
+                <input name="tiankongsize216054173" type="hidden" value="1"/>
+              </ul>
+              <input name="answertype216054173" type="hidden" value="2"/>
+            </div>
+          </div>
+          <div class="singleQuesId" data="216054174">
+            <div class="TiMu newTiMu" data="2">
+              <div class="Zy_TItle"><span class="newZy_TItle">【填空题】</span><p>技术创新</p></div>
+              <ul class="Zy_ulTk">
+                <textarea id="answerEditor2160541741" name="answerEditor2160541741"></textarea>
+                <input name="tiankongsize216054174" type="hidden" value="1"/>
+              </ul>
+              <input name="answertype216054174" type="hidden" value="2"/>
+            </div>
+          </div>
+        </form>
+        """
+        parsed = decode_questions_info(html)
+        self.assertEqual(parsed["work_title"], "China's Story - Notes")
+        q0, q1 = parsed["questions"]
+        self.assertIn("Task 1 Complete", q0["title"])
+        self.assertEqual(q1["quiz_title"], "China's Story - Notes")
+
+        cfg = to_payload(defaults())
+        cfg["tiku"]["submit"] = "true"
+        cfg["ai"].update(
+            enabled="true",
+            check_connection="false",
+            retries="1",
+            endpoint="https://model.invalid:8443/v1",
+            key="k",
+            model="m",
+            min_interval_seconds="0",
+        )
+        ai = AIClient(cfg["ai"])
+        seen_payloads = []
+
+        def fake_post(_owner, _method, _url, **kwargs):
+            seen_payloads.append(kwargs["json"]["messages"])
+            user_text = kwargs["json"]["messages"][-1]["content"][0]["text"]
+            resp = requests.Response()
+            resp.status_code = 200
+            resp.headers["Content-Type"] = "application/json"
+            if "技术创新" in user_text:
+                # 模拟首轮返回空数组后触发自纠错重试并成功给出英文翻译。
+                tech_calls = sum(1 for m in seen_payloads if "技术创新" in m[-1]["content"][0]["text"])
+                body = {"choices": [{"message": {"content": '{"Answer":[]}' if tech_calls == 1 else '{"Answer":["technological innovation"]}'}}]}
+            else:
+                body = {"choices": [{"message": {"content": '{"Answer":["screen size"]}'}}]}
+            resp._content = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            resp._content_consumed = True
+            return resp
+
+        router = AnswerRouter(cfg, _make_channel(), ai=ai)
+        client = Chaoxing(tiku=router)
+        client.desktop_media_context = SimpleNamespace(chapter="1.5.2 China's Story")
+        session = Mock()
+        session.get.return_value = SimpleNamespace(status_code=200, text=html)
+        session.post.return_value = Mock(status_code=200, json=Mock(return_value={"status": True, "msg": "ok"}))
+        with patch.object(SessionManager, "get_session", return_value=session), patch(
+            "chaoxing_desktop.answers.service_request", side_effect=fake_post
+        ), patch.object(client, "_check_work_result", return_value=None):
+            result = client.study_work(
+                {"courseId": "267649750", "clazzId": "1", "cpi": "1", "title": "《专业英语》2026秋-2027春"},
+                {"jobid": "work-1", "enc": "e"},
+                {"knowledgeid": "1256840195", "ktoken": "k", "cpi": "1"},
+            )
+        self.assertIs(result, StudyResult.SUCCESS)
+        # AI 请求携带课程、章节与测验背景，且重试反馈明确要求非空数组。
+        tech_msgs = [m for m in seen_payloads if "技术创新" in m[-1]["content"][0]["text"]]
+        self.assertEqual(len(tech_msgs), 2)
+        self.assertIn("课程：《专业英语》2026秋-2027春", tech_msgs[0][-1]["content"][0]["text"])
+        self.assertIn("测验：China's Story - Notes", tech_msgs[0][-1]["content"][0]["text"])
+        self.assertTrue(any("不要返回空数组" in m["content"] for m in tech_msgs[1] if m["role"] == "system"))
+        submitted = session.post.call_args.kwargs["data"]
+        self.assertEqual(submitted["answerEditor2160541741"], "technological innovation")
+        self.assertNotIn("work_title", submitted)
+
+    def test_matching_question_type_11_end_to_end_and_rejection(self):
+        html = """
+        <h3>China's Story - Notes</h3>
+        <form id="form1" method="post">
+          <div class="singleQuesId" data="216054175" id="question216054175">
+            <div class="TiMu newTiMu" data="11">
+              <div class="Zy_TItle"><i>4</i><div><span class="newZy_TItle">【连线题】</span><p>Match the Chinese and English</p></div></div>
+              <div class="matching" id="connLine_216054175">
+                <ul class="ulTop firstUlList">
+                  <li class="groupTitile">第一组数据</li>
+                  <li><i>1、</i><div><a><p>碳中和</p></a></div></li>
+                  <li><i>2、</i><div><a><p>低碳社会</p></a></div></li>
+                  <li><i>3、</i><div><a><p>可持续发展</p></a></div></li>
+                  <li><i>4、</i><div><a><p>探索未来</p></a></div></li>
+                </ul>
+                <ul class="ulTop secondUlList">
+                  <li class="groupTitile">第二组数据</li>
+                  <li><i>A、</i><div><a><p>sustainable development</p></a></div></li>
+                  <li><i>B、</i><div><a><p>explore the future</p></a></div></li>
+                  <li><i>C、</i><div><a><p>carbon neutrality</p></a></div></li>
+                  <li><i>D、</i><div><a><p>low-carbon society</p></a></div></li>
+                </ul>
+                <ul class="ulTop thirdUlList">
+                  <li class="lineOption" index="1"><select><option value=""></option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select></li>
+                  <li class="lineOption" index="2"><select><option value=""></option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select></li>
+                  <li class="lineOption" index="3"><select><option value=""></option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select></li>
+                  <li class="lineOption" index="4"><select><option value=""></option><option value="A">A</option><option value="B">B</option><option value="C">C</option><option value="D">D</option></select></li>
+                </ul>
+              </div>
+              <input type="hidden" name="answer216054175" value=""/>
+              <input type="hidden" name="answertype216054175" value="11"/>
+            </div>
+          </div>
+        </form>
+        """
+        parsed = decode_questions_info(html)
+        q = parsed["questions"][0]
+        self.assertEqual(q["type"], "matching")
+        self.assertEqual(q["title"], "Match the Chinese and English")
+        self.assertTrue(q["matching_layout"]["supported"])
+        self.assertIn("第一组：", q["options"])
+        self.assertIn("C. carbon neutrality", q["options"])
+
+        cfg = to_payload(defaults())
+        cfg["tiku"]["submit"] = "true"
+        router = AnswerRouter(cfg, _make_channel())
+        # 支持位置数组、显式序号配对与右侧文本，拒绝非法编号。
+        self.assertEqual(router.normalize(["C", "D", "A", "B"], q), "1→C，2→D，3→A，4→B")
+        self.assertEqual(router.normalize(["4-B", "1-C", "3-A", "2-D"], q), "1→C，2→D，3→A，4→B")
+        self.assertEqual(
+            router.normalize(["1-carbon neutrality", "2-low-carbon society", "3-sustainable development", "4-explore the future"], q),
+            "1→C，2→D，3→A，4→B",
+        )
+        self.assertIsNone(router.normalize(["C", "D", "Z", "B"], q))
+
+        # 端到端通过 AI 提交官方 getOneConnLineAnswer JSON 数组格式。
+        fake_ai = Mock(last_metrics=dict(requests=1, retries=0, elapsed_ms=15))
+        fake_ai.query.return_value = json.dumps(["C", "D", "A", "B"])
+        cfg["ai"]["enabled"] = "true"
+        cfg["ai"]["check_connection"] = "false"
+        router_ai = AnswerRouter(cfg, _make_channel(), ai=fake_ai)
+        client = Chaoxing(tiku=router_ai)
+        session = Mock()
+        session.get.return_value = SimpleNamespace(status_code=200, text=html)
+        session.post.return_value = Mock(status_code=200, json=Mock(return_value={"status": True, "msg": "ok"}))
+        with patch.object(SessionManager, "get_session", return_value=session), patch.object(
+            client, "_check_work_result", return_value=None
+        ):
+            result = client.study_work(
+                {"courseId": "267649750", "clazzId": "1", "cpi": "1", "title": "《专业英语》"},
+                {"jobid": "work-1", "enc": "e"},
+                {"knowledgeid": "1256840195", "ktoken": "k", "cpi": "1"},
+            )
+        self.assertIs(result, StudyResult.SUCCESS)
+        submitted = session.post.call_args.kwargs["data"]
+        self.assertEqual(submitted["answertype216054175"], "11")
+        self.assertEqual(
+            json.loads(submitted["answer216054175"]),
+            [
+                {"name": "1", "content": "C"},
+                {"name": "2", "content": "D"},
+                {"name": "3", "content": "A"},
+                {"name": "4", "content": "B"},
+            ],
+        )
+
+        # 缺少隐藏 answer 域的异常连线题必须拒绝且不调用 AI。
+        broken = decode_questions_info(html.replace('name="answer216054175"', 'name="other"'))["questions"][0]
+        self.assertFalse(broken["matching_layout"]["supported"])
+        fake_ai.reset_mock()
+        self.assertIsNone(router_ai.query(broken))
+        fake_ai.query.assert_not_called()
 
 
 if __name__ == "__main__":

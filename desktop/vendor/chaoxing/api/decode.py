@@ -198,13 +198,21 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
 
 def _activity_job(card, *, linked=True):
     prop = card.get('property') or {}
-    required = card.get('job') if type(card.get('job')) is bool else None
+    jobid = str(card.get('jobid') or prop.get('jobid') or '')
+    if type(card.get('job')) is bool:
+        required = card['job']
+    elif linked and 'job' not in card and not jobid:
+        # 官方 documentJob.js 仅在存在真实 jobid 且附件带 job 标记时视为任务点；
+        # 已按 mid 关联服务端附件但既无 job 又无 jobid（仅有编辑器 _jobid）的投票为非任务点。
+        required = False
+    else:
+        required = None
     module = str(prop.get('module') or card.get('module') or '')
     return dict(type='activity', required=required, isPassed=card.get('isPassed') is True,
                 server_finished=bool(linked and card.get('jobid') and not card.get('job')),
                 page_variant='insertvote-v2' if module == 'insertvote' else 'unsupported',
                 mid=str(prop.get('mid') or card.get('mid') or ''),
-                jobid=str(card.get('jobid') or prop.get('jobid') or ''),
+                jobid=jobid,
                 name=prop.get('title') or '章节投票／问卷', property=dict(prop),
                 enc=card.get('enc', ''), jtoken=card.get('jtoken', ''), microTopicId=card.get('microTopicId', ''))
 
@@ -242,12 +250,19 @@ def _activity_cards(html_text, cards):
     return jobs
 
 
-def _discussion_job(card):
+def _discussion_job(card, *, linked=True):
     prop = card.get('property') or {}
-    required = card.get('job') if type(card.get('job')) is bool else None
+    jobid = str(card.get('jobid') or prop.get('jobid') or '')
+    if type(card.get('job')) is bool:
+        required = card['job']
+    elif prop.get('isJob') is False and not jobid:
+        required = False
+    else:
+        required = None
     return dict(type='discussion', required=required, isPassed=card.get('isPassed') is True,
+                server_finished=bool(linked and card.get('jobid') and not card.get('job')),
                 mid=str(prop.get('mid') or card.get('mid') or ''),
-                jobid=str(card.get('jobid') or prop.get('jobid') or ''),
+                jobid=jobid,
                 name=prop.get('title') or '章节讨论', property=dict(prop), enc=card.get('enc', ''))
 
 
@@ -261,7 +276,7 @@ def _discussion_cards(html_text, cards):
             if not isinstance(data, dict):
                 raise ValueError
         except (ValueError, TypeError):
-            jobs.append(dict(type='discussion', required=None, mid='', jobid='', name='讨论模块数据无法识别'))
+            jobs.append(dict(type='discussion', required=None, server_finished=False, mid='', jobid='', name='讨论模块数据无法识别'))
             continue
         mid = str(data.get('mid') or '')
         matches = [c for c in cards if mid and str((c.get('property') or {}).get('mid') or c.get('mid') or '') == mid]
@@ -270,7 +285,7 @@ def _discussion_cards(html_text, cards):
             card['property'] = dict(data, **(card.get('property') or {}))
         else:
             card = dict(property=data)  # No qualification by array index/title.
-        jobs.append(_discussion_job(card))
+        jobs.append(_discussion_job(card, linked=len(matches) == 1))
     return jobs
 
 
@@ -521,18 +536,37 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     else:
         logger.warning("未找到字体文件，可能是未加密的题目不进行解密")
 
+    # 提取测验标题（跳过题型分组标题 newTestType），供 AI 结合测验背景作答短题干或纯图题。
+    work_title = _extract_work_title(soup)
+
     # 处理所有问题
     questions = []
     for div_tag in soup.find("form").find_all("div", class_="singleQuesId"):
         question = _process_question(div_tag, font_decoder)
         if question:
+            if work_title:
+                question["quiz_title"] = work_title
             questions.append(question)
 
     # 更新表单数据
     form_data["questions"] = questions
+    if work_title:
+        form_data["work_title"] = work_title
     form_data["answerwqbid"] = ",".join([q["id"] for q in questions]) + ","
 
     return form_data
+
+
+def _extract_work_title(soup: BeautifulSoup) -> str:
+    """提取测验页顶部的测验标题，排除题型分组标题与题目内部节点。"""
+    for heading in soup.select("h2, h3"):
+        classes = heading.get("class") or []
+        if "newTestType" in classes or heading.find_parent("div", class_="singleQuesId"):
+            continue
+        text = re.sub(r"\s+", " ", heading.get_text(" ", strip=True)).strip()
+        if text:
+            return text[:200]
+    return ""
 
 
 def _extract_form_data(soup: BeautifulSoup) -> Dict[str, Any]:
@@ -568,12 +602,52 @@ def _extract_form_data(soup: BeautifulSoup) -> Dict[str, Any]:
     return form_data
 
 
+_NON_IMAGE_EXT_RE = re.compile(
+    r'\.(?:rar|zip|7z|tar|gz|bz2|xz|pdf|docx?|pptx?|xlsx?|csv|txt|rtf|wps|mp3|wav|m4a|aac|ogg|flac|wma|mp4|mov|avi|mkv|flv|wmv|webm|swf|psd|dwg|apk|exe)$',
+    re.I,
+)
+_NON_IMAGE_TYPES = {
+    'rar', 'zip', '7z', 'tar', 'gz', 'pdf', 'doc', 'docx', 'ppt', 'pptx',
+    'xls', 'xlsx', 'csv', 'txt', 'rtf', 'wps', 'mp3', 'wav', 'm4a', 'aac',
+    'ogg', 'flac', 'mp4', 'mov', 'avi', 'mkv', 'flv', 'swf', 'psd', 'dwg',
+}
+_IMAGE_EXT_RE = re.compile(r'\.(?:png|jpe?g|gif|webp|bmp|svg|ico)$', re.I)
+
+
+def _has_unsupported_attachment(div_tag) -> bool:
+    """检测题目中是否包含除图片外的附件（音视频、压缩包、文档下载或嵌入媒体框架）。"""
+    if div_tag is None:
+        return False
+    if div_tag.select_one('audio, video, object, embed, iframe'):
+        return True
+    for box in div_tag.select('.attach, .attachNew, .fileAttach, .ans-attach-ct'):
+        if box.select_one('a[href], a[onclick], audio, video, iframe, object, embed') or box.get_text(strip=True):
+            return True
+    for link in div_tag.find_all('a'):
+        href = str(link.get('href') or '').strip()
+        if not href or href.lower().startswith(('javascript:', '#')):
+            continue
+        link_type = str(link.get('type') or '').strip().lower()
+        if link_type in _NON_IMAGE_TYPES:
+            return True
+        path = urlsplit(href).path
+        if _IMAGE_EXT_RE.search(path):
+            continue
+        if ('/ueditorupload/read' in path.lower()
+                or 'objectid=' in href.lower()
+                or '/download' in path.lower()
+                or _NON_IMAGE_EXT_RE.search(path)):
+            return True
+    return False
+
+
 def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
     """处理单个问题"""
     # 提取问题ID和题目类型
     question_id = div_tag.attrs.get("data", "")
     q_type_code = div_tag.find("div", class_="TiMu").attrs.get("data", "")
     q_type = _get_question_type(q_type_code)
+    unsupported_attachment = _has_unsupported_attachment(div_tag)
 
     # 提取题目内容和选项
     title_div = div_tag.find("div", class_="Zy_TItle")
@@ -586,16 +660,23 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
     # never guess by trimming digits from a year or mathematical expression.
     q_title = re.sub(
         r'^\s*(?:\d+\s*[.、。]?\s*)?[\[(【（]\s*'
-        r'(?:单选题|多选题|判断题|填空题|简答题|名词解释|完形填空|阅读理解)'
+        r'(?:单选题|多选题|判断题|填空题|简答题|名词解释|完形填空|阅读理解|听力题|连线题|其它|其他)'
         r'(?:\s*[,，]\s*\d+(?:\.\d+)?\s*分)?\s*[\])】）]\s*',
         '', q_title,
     )
-    q_options = []
-    for li in options_list:
-        q_options.append(_extract_choices(li, font_decoder))
-    # 排序选项
-    q_options.sort()
-    q_options = '\n'.join(q_options)
+    matching_layout = None
+    compound_layout = None
+    if q_type == 'matching':
+        matching_layout, q_options = _decode_matching_layout(div_tag, question_id, font_decoder)
+    elif q_type in ('reading', 'listening'):
+        compound_layout, q_options = _decode_compound_layout(div_tag, question_id, font_decoder)
+    else:
+        q_options = []
+        for li in options_list:
+            q_options.append(_extract_choices(li, font_decoder))
+        # 排序选项
+        q_options.sort()
+        q_options = '\n'.join(q_options)
 
     completion_fields = []
     layout = None
@@ -603,6 +684,9 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
         layout, completion_fields = _decode_completion_layout(div_tag, question_id)
     return {
         'completion_layout': layout,
+        'matching_layout': matching_layout,
+        'compound_layout': compound_layout,
+        'unsupported_attachment': unsupported_attachment,
         'blank_count': len(completion_fields) or None,
         'completion_fields': completion_fields,
         "id": question_id,
@@ -713,6 +797,223 @@ def _decode_completion_layout(div_tag, question_id: str) -> Tuple[Dict[str, Any]
     return layout, []
 
 
+def _decode_matching_layout(div_tag, question_id: str, font_decoder=None) -> Tuple[Dict[str, Any], str]:
+    """解析超星连线题（type=11）的两组数据、下拉映射与隐藏答案域，对应官方 getOneConnLineAnswer。"""
+    layout: Dict[str, Any] = dict(
+        question_id=question_id,
+        supported=False,
+        left=[],
+        right=[],
+        slots=[],
+        reason='连线题表单结构不完整，无法确认提交映射',
+    )
+    if not question_id:
+        return layout, ''
+
+    def _extract_group(ul_class: str) -> List[Tuple[str, str]]:
+        ul = div_tag.find('ul', class_=ul_class)
+        if not ul:
+            return []
+        items: List[Tuple[str, str]] = []
+        for li in ul.find_all('li', recursive=False):
+            if 'groupTitile' in (li.get('class') or []):
+                continue
+            label_tag = li.find('i')
+            raw_label = _extract_title(label_tag, font_decoder).strip() if label_tag else ''
+            label = re.sub(r'[.、．:：\s]+$', '', raw_label)
+            body_tag = li.find('div') or li
+            body = _extract_title(body_tag, font_decoder).strip()
+            if body_tag is li and raw_label and body.startswith(raw_label):
+                body = body[len(raw_label):].strip()
+            if label and body:
+                items.append((label, body))
+        return items
+
+    left = _extract_group('firstUlList')
+    right = _extract_group('secondUlList')
+    third = div_tag.find('ul', class_='thirdUlList')
+    slots: List[Dict[str, Any]] = []
+    seen_names = set()
+    if third:
+        for li in third.find_all('li', class_='lineOption'):
+            name = str(li.get('index') or '').strip()
+            select = li.find('select')
+            if not name or name in seen_names or not select:
+                slots = []
+                break
+            choices = []
+            for opt in select.find_all('option'):
+                val = str(opt.get('value') or '').strip().upper()
+                if val and val not in choices:
+                    choices.append(val)
+            if not choices:
+                slots = []
+                break
+            seen_names.add(name)
+            slots.append(dict(name=name, choices=choices))
+
+    has_hidden = any(
+        str(inp.get('type') or '').lower() == 'hidden' and str(inp.get('name') or '') == f'answer{question_id}'
+        for inp in div_tag.find_all('input')
+    )
+    options_lines: List[str] = []
+    if left:
+        options_lines.append('第一组：')
+        options_lines.extend(f'{k}. {v}' for k, v in left)
+    if right:
+        options_lines.append('第二组：')
+        options_lines.extend(f'{k}. {v}' for k, v in right)
+    options_text = '\n'.join(options_lines)
+
+    if left and right and slots and has_hidden and len(slots) <= 50:
+        slots.sort(key=lambda s: (int(s['name']) if s['name'].isdigit() else 0, s['name']))
+        layout.update(
+            supported=True,
+            left=[dict(name=k, text=v) for k, v in left],
+            right=[dict(name=k, text=v) for k, v in right],
+            slots=slots,
+            reason='',
+        )
+    return layout, options_text
+
+
+def _decode_compound_layout(div_tag, question_id: str, font_decoder=None) -> Tuple[Dict[str, Any], str]:
+    """解析超星复合题（阅读理解 type=15 / 听力题 type=19）的子题结构与提交映射，对应官方 setReadComprehensionAnswer。"""
+    layout: Dict[str, Any] = dict(
+        question_id=question_id,
+        supported=False,
+        items=[],
+        reason='复合题表单结构不完整，无法确认提交映射',
+    )
+    if not question_id:
+        return layout, ''
+
+    container = div_tag.find('div', class_='readComprehensionQues', attrs={'data': question_id})
+    if container is None:
+        container = div_tag.find('div', class_='readComprehensionQues') or div_tag
+
+    has_hidden = any(
+        str(inp.get('type') or '').lower() == 'hidden' and str(inp.get('name') or '') == f'answer{question_id}'
+        for inp in div_tag.find_all('input')
+    )
+    if not has_hidden:
+        return layout, ''
+
+    sub_type_map = {
+        '0': 'single',
+        '1': 'multiple',
+        '2': 'completion',
+        '3': 'judgement',
+        '4': 'shortanswer',
+    }
+    sub_type_labels = {
+        'single': '单选题',
+        'multiple': '多选题',
+        'completion': '填空题',
+        'judgement': '判断题',
+        'shortanswer': '简答题',
+    }
+
+    raw_items = container.find_all('div', class_='readCompreHensionItem')
+    if not raw_items or len(raw_items) > 50:
+        layout['reason'] = '复合题子题数量为空或超过上限'
+        return layout, ''
+
+    items: List[Dict[str, Any]] = []
+    options_lines: List[str] = []
+    seen_ids = set()
+
+    for idx, item_div in enumerate(raw_items, 1):
+        reading_el = item_div.find(class_=f'readingItem{question_id}')
+        child_id_inp = item_div.find('input', attrs={'name': 'readCompreHension-childId'})
+        child_type_inp = item_div.find('input', attrs={'name': 'readCompreHension-childType'})
+
+        item_id = str((reading_el.get('itemid') if reading_el else '') or (child_id_inp.get('value') if child_id_inp else '')).strip()
+        sub_code = str((reading_el.get('qtype') if reading_el else '') or (child_type_inp.get('value') if child_type_inp else '')).strip()
+        if child_id_inp and str(child_id_inp.get('value') or '').strip() not in ('', item_id):
+            layout['reason'] = f'第 {idx} 道子题标识不一致，无法安全提交'
+            return layout, ''
+        if child_type_inp and str(child_type_inp.get('value') or '').strip() not in ('', sub_code):
+            layout['reason'] = f'第 {idx} 道子题题型不一致，无法安全提交'
+            return layout, ''
+        sub_kind = sub_type_map.get(sub_code)
+        if not item_id or item_id in seen_ids or not sub_kind or reading_el is None:
+            layout['reason'] = f'第 {idx} 道子题类型（{sub_code or "未知"}）或结构尚未适配'
+            return layout, ''
+        seen_ids.add(item_id)
+
+        stem = ''
+        clear_div = item_div.find('div', class_='clear')
+        if clear_div:
+            body_div = clear_div.find('div', class_='clearfix')
+            if body_div:
+                stem = _extract_title(body_div, font_decoder).strip()
+            else:
+                stem = _extract_title(clear_div, font_decoder).strip()
+        stem = re.sub(r'^\s*\(\d+\)\s*[\[(【（][^\]】）)]+[\])】）]\s*', '', stem)
+
+        sub_entry: Dict[str, Any] = dict(
+            index=idx,
+            id=item_id,
+            sub_type_code=sub_code,
+            type=sub_kind,
+            title=stem,
+            options=[],
+            blank_count=None,
+        )
+
+        if sub_kind in ('single', 'multiple'):
+            choices: List[Dict[str, str]] = []
+            seen_keys = set()
+            for li in reading_el.find_all('li', recursive=False):
+                span = li.find('span', attrs={'data': True})
+                key = str(span.get('data') or '').strip().upper() if span else ''
+                after = li.find('a', class_='after')
+                text = _normalize_choice_text(_extract_title(after or li, font_decoder), font_decoder)
+                if not after and key and text.upper().startswith(key):
+                    text = text[len(key):].lstrip('.、．:：\t ')
+                if not key or key in seen_keys or not text:
+                    layout['reason'] = f'第 {idx} 道子题选项结构无效'
+                    return layout, ''
+                seen_keys.add(key)
+                choices.append(dict(key=key, text=text))
+            if not choices:
+                layout['reason'] = f'第 {idx} 道子题缺少选项'
+                return layout, ''
+            sub_entry['options'] = choices
+            options_lines.append(f'({idx}) [{sub_type_labels[sub_kind]}] {stem}')
+            options_lines.extend(f'  {c["key"]}. {c["text"]}' for c in choices)
+        elif sub_kind == 'judgement':
+            options_lines.append(f'({idx}) [判断题] {stem}')
+        elif sub_kind == 'completion':
+            blank_inp = (
+                item_div.find('input', id=f'blankNum{question_id}{item_id}')
+                or item_div.find('input', attrs={'name': f'{item_id}blankNum'})
+            )
+            raw_count = str(blank_inp.get('value') or '').strip() if blank_inp else ''
+            if not re.fullmatch(r'[1-9]\d*', raw_count) or int(raw_count) > 100:
+                layout['reason'] = f'第 {idx} 道子题填空数量无效或超出上限'
+                return layout, ''
+            blank_count = int(raw_count)
+            editors = [
+                ta for ta in item_div.find_all('textarea')
+                if str(ta.get('id') or '').startswith(f'answerEditor{question_id}{item_id}')
+                or str(ta.get('name') or '').startswith(f'answerEditor{item_id}')
+            ]
+            if editors and len(editors) != blank_count:
+                layout['reason'] = f'第 {idx} 道子题填空输入框数量与 blankNum 不一致'
+                return layout, ''
+            sub_entry['blank_count'] = blank_count
+            options_lines.append(f'({idx}) [填空题，共 {blank_count} 空] {stem}')
+        elif sub_kind == 'shortanswer':
+            options_lines.append(f'({idx}) [简答题] {stem}')
+
+        items.append(sub_entry)
+
+    layout.update(supported=True, items=items, reason='')
+    return layout, '\n'.join(options_lines)
+
+
 def _get_question_type(type_code: str) -> str:
     """根据题型代码返回题型名称"""
     type_map = {
@@ -721,6 +1022,9 @@ def _get_question_type(type_code: str) -> str:
         "2": "completion",  # 填空题
         "3": "judgement",  # 判断题
         "4": "shortanswer",  # 简答题
+        "11": "matching",  # 连线题
+        "15": "reading",  # 阅读理解
+        "19": "listening",  # 听力题
     }
 
     if type_code in type_map:
@@ -731,7 +1035,7 @@ def _get_question_type(type_code: str) -> str:
 
 
 def _extract_title(element, font_decoder=None) -> str:
-    """提取标题内容，支持解码加密字体"""
+    """提取标题内容，支持解码加密字体，并在相邻段落之间保留空格避免英文粘连。"""
     if not element:
         return ""
 
@@ -739,13 +1043,19 @@ def _extract_title(element, font_decoder=None) -> str:
     content = []
     for item in element.descendants:
         if isinstance(item, NavigableString):
-            content.append(item.string or "")
+            piece = (item.string or "").replace("\r", "").replace("\t", "").replace("\n", "")
+            if piece:
+                content.append(piece)
         elif item.name == "img":
-            img_url = item.get("src", "")
-            content.append(f'<img src="{escape(img_url, quote=True)}">')
+            img_url = str(item.get("src") or "").strip()
+            # 忽略空图源及编辑器附件类型图标（如 icon_rar.gif），避免干扰题干显示与识图校验。
+            if img_url and "/filetypeimages/" not in img_url.lower():
+                content.append(f'<img src="{escape(img_url, quote=True)}">')
+        elif item.name in ("p", "br"):
+            if content and not content[-1].endswith((" ", "　")):
+                content.append(" ")
 
-    raw_content = "".join(content)
-    cleaned_content = raw_content.replace("\r", "").replace("\t", "").replace("\n", "")
+    cleaned_content = "".join(content)
 
     # 如果有字体解码器，进行解码
     if font_decoder:

@@ -7,7 +7,7 @@
 - 实际章节附件为 `type=vote`、`property.module=insertvote`；HTML 含 `iframe[module=insertvote]`，原始 iframe 可以没有 `src`。按 `mid` 与服务端附件唯一关联，不按标题或数组顺序匹配。
 - 官方 `ueditor.parse.js` 将其渲染至 `/ananas/modules/zt/vote/index-pc-new.html`；旧 `index-pc.html` 入口只保留发现结果，没有套用新版提交合同。
 - 克隆课程的原始 iframe `data.id` 与附件 `property.id` 可以不同。本实现保留原始 `entry_property`，采用当前章节服务端附件的原生活动 ID；不互相覆盖。
-- 必做资格只接受附件明确的布尔 `job`。未匹配到附件、缺少 `mArg` 或缺少资格时保留发现记录，避免误入空章节成功路径。
+- 必做资格只接受附件明确的布尔 `job`；已按 `mid` 关联到服务端附件、且既无 `job` 标志又无真实 `jobid`（仅含编辑器 `_jobid`）的投票视为非任务点（`required=False`），与官方 `documentJob.js` 的 `hasJobToFinish()` 一致。未匹配到附件、缺少 `mArg` 或缺少资格时保留发现记录，避免误入空章节成功路径。
 - 官方 `documentJob.js/checkJobFinish` 在匹配同一 jobid 后使用服务端附件的 `!job` 判断已完成。本实现将这一事实保留为独立的 `server_finished`，不以 CSS 绿点或 `JC.completed` 当作提交证据。
 
 ## 进入答卷与身份
@@ -34,9 +34,9 @@
 
 `questioncount` 必须等于实际 `questionlist` 长度且不为空。单活动最多 100 题，单题最多 100 选项。当前支持同页纯文本单选 `type=0`、多选 `type=1`、简答 `type=4`、论述 `type=6`。保留每题原生 `id`，题干为 `content`，`ismust=1` 为必答（与原生模板一致）。
 
-选择题 `options` 为 JSON 数组；`name` 是官方表单的**原生提交值**，`content` 是选项内容。在当前样例中 name 恰为 A/B；本实现读取此值，不从显示序号生成 A/B，也不使用内容子串匹配。
+选择题优先读取官方模板实际遍历的 `answer` 选项列表，同时检查原始 `options` 数组（自动忽略超星服务端附带的 `{"ismust":"1"}` 元数据项）；`name` 是官方表单的**原生提交值**，`content` 是选项内容。在当前样例中 name 恰为 A/B；本实现读取此值，不从显示序号生成 A/B，也不使用内容子串匹配。
 
-多选的 `answerLimitMap.min/max` 均需合法整数；没有该映射时，官方模板不应用数量上限，最大值取可用选项数。填写时至少一项。固定好仅用于文本，精确为单字 `好`。未知 `jsonConfig/config`、分页、图片、媒体附件或扩展选项结构均保留未适配，整卷不自动提交。文本在没有额外格式合同时使用本地 1000 字上限，不声称这是平台通用限制。
+多选的 `answerLimitMap.min/max` 接受合法整数或纯数字字符串（与官方 `answerQuestionChapter.js` 的 `parseInt` 一致）；没有该映射时，官方模板不应用数量上限，最大值取可用选项数。填写时至少一项。固定好仅用于文本，精确为单字 `好`。未知 `jsonConfig/config`、分页、图片、媒体附件或扩展选项结构均保留未适配，整卷不自动提交。文本在没有额外格式合同时使用本地 1000 字上限，不声称这是平台通用限制。
 
 ## 一次提交与章节任务回调
 

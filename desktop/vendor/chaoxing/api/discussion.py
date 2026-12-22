@@ -186,6 +186,19 @@ class DiscussionAdapter:
                                                    or body_soup.select_one('img, video, audio, iframe')),
                      can_publish=native.get('lock_reply') == 0 and bool(BeautifulSoup(text, 'lxml').select_one('.topicDetail_editContainer textarea')))
 
+    def _topic_own_reply_count(self, topic):
+        """回查官方 getTopic 接口的 myReplysCount，用于确认 allowViewReply=0 或空列表时的零本人回复。"""
+        data = self.data(f'/course/topic/{topic.topic_id}/getTopic', None)
+        datas = data.get('datas')
+        if not isinstance(datas, dict):
+            return None
+        if (str(datas.get('uuid')) != topic.topic_id
+                or str(datas.get('bbsid')) != topic.space_id
+                or str(datas.get('id')) != topic.numeric_id):
+            return None
+        count = datas.get('myReplysCount')
+        return count if type(count) is int and count >= 0 else None
+
     def own_reply(self, topic):
         params = dict(bbsid=topic.space_id, uuid=topic.topic_id, tag='classId'+topic.clazz_id, order=2)
         seen = set()
@@ -211,16 +224,20 @@ class DiscussionAdapter:
                     break
                 poff = data.get('poff')
                 if not isinstance(poff, dict) or type(poff.get('lastPage')) is not int or poff['lastPage'] not in (0, 1):
-                    return ReplyLookup(False)
+                    break
                 if poff['lastPage'] == 1:
                     return ReplyLookup(True)
                 cursor = (str(poff.get('lastValue', '')), str(poff.get('lastAuxValue', '')))
                 if cursor in seen or not cursor[0] or not rows:
-                    return ReplyLookup(False)
+                    break
                 seen.add(cursor)
                 params.update(lastValue=poff['lastValue'])
                 if poff.get('lastAuxValue') is not None:
                     params['lastAuxValue'] = poff['lastAuxValue']
+        # 教师关闭发表前查看他人回复（allowViewReply=0）、本班暂无回复或超过 20 页时，
+        # getReplyList 无法仅凭 poff.lastPage=1 证明零本人回复，改由官方 getTopic 计数核实。
+        if time.monotonic() - started <= 60 and self._topic_own_reply_count(topic) == 0:
+            return ReplyLookup(True)
         return ReplyLookup(False)
 
     def publish_once(self, topic, content):

@@ -5,7 +5,7 @@
 ## 识别与身份
 
 - 章节 cards HTML 中 `iframe` 的 pathname 为 `/ananas/modules/insertbbs/index.html`，忽略版本参数。读取 JSON `data`，通过 `mid` 匹配 `mArg.attachments[].property.mid`，不按标题或数组次序关联。
-- 必做资格来自匹配附件明确的布尔 `job=true`；`false` 跳过，缺失 / 非布尔保留待处理。`isPassed=true` 不再发帖。`jobid` 与 `_jobid` 保留原语义。
+- 必做资格来自匹配附件明确的布尔 `job=true`；`job=false`（或顶层缺 `job` 与 `jobid` 且 `property.isJob=false`）跳过，其余缺失 / 非布尔保留待处理。已按 `mid` 关联到服务端附件、带真实 `jobid` 且平台移除 `job=true` 的讨论（对应官方 `documentJob.js/checkJobFinish`）记为 `server_finished=true`，与 `isPassed=true` 一并跳过且任务状态记为已确认。`jobid` 与 `_jobid` 保留原语义。
 - `/mooc-ans/bbscircle/chapter` 参数为 `mtopicid`、`jobid`、`isPortal=false`、`knowledgeid`、`ut=s`、`clazzId`、`enc`、`utenc`、`courseid`、`isJob=true`。`enc` 来自匹配附件；不以其他签名替代 `utenc`。所测官方模块在缺少 `top.utEnc` 时序列化为字符串 `undefined`，该分支已实际读通；有原值时优先使用原值。
 - 入口返回 `#topicMainDiv[data]`，其 `data` 是详情地址；`input#isFinished` 是此服务器返回的关联任务状态。只接受标准 groupweb v3 路径 `/course/topic/v3/bbs/{bbsid}/{topicUUID}/replysList?courseId=…&classId=…`。
 - 详情 HTML 的 `window.obj` 中包含 JSON 字面量 `user`、`topic`、`course`、`circle` 与字符串 `urlToken`。只解析这些字面量，不执行 JS。比较 `user.puid` 与当前平台账号 UID，校验 `course.courseId/classId`、`topic.chapterId`、`topic.uuid/bbsid`、`circle.bbsid`、`topic.quoteInfo.jobId`。模块 mid、话题 UUID、数值 `topic.id` 分开保存。
@@ -16,7 +16,7 @@
 
 要求 `status` 为布尔且为 true、`datas` 为列表。每条回复的 `bbsid`、`topic_id` 分别匹配空间和话题数值 ID；本人依据 `createrPuid`，顶层依据 `parent_id=-1`，不按昵称或 HTML 中“编辑”字样识别。只读本人的正文用于发布读回，其他学生正文不发送给模型、不作为回复素材。
 
-先查置顶，再查普通列表，直到 `poff.lastPage=1`。分页预算为 20 页 / 每页至多 1000 条 / 60 秒；异常、缺字段、游标循环或预算耗尽表示无法确认，不作为零本人回复。
+先查置顶，再查普通列表，直到 `poff.lastPage=1`。分页预算为 20 页 / 每页至多 1000 条 / 60 秒；当教师设置发表回复前不可见他人回复（`allowViewReply=0`）、本班暂无回复或超出分页预算导致普通列表返回空列表／未到 `lastPage=1` 时，追加只读 GET `/course/topic/{topicUUID}/getTopic`，核对 `uuid`、`bbsid`、`id` 与当前话题完全一致后，仅当整数 `myReplysCount == 0` 才确认零本人回复；否则仍视为无法确认，避免重复发布。
 
 ## 一次发布与核验
 
