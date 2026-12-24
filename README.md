@@ -12,7 +12,7 @@
 
 ## 下载与安装
 
-[0.7.1 正式版（v0.7.1）](https://github.com/mikubob/ChaoXingDeskTop/releases/tag/v0.7.1) 提供 Windows x64 安装包、源码 ZIP 和 SHA-256 校验清单。[GitHub 发行历史](https://github.com/mikubob/ChaoXingDeskTop/releases)
+[0.7.1 正式版（v0.7.1-rebuild）](https://github.com/mikubob/ChaoXingDeskTop/releases/tag/v0.7.1-rebuild) 提供 Windows x64 安装包、源码 ZIP 和 SHA-256 校验清单。[GitHub 发行历史](https://github.com/mikubob/ChaoXingDeskTop/releases)
 
 下载并运行安装包，按提示完成安装后，从桌面或开始菜单打开「超星桌面版」。首次使用可以直接选择「离线演示」，体验界面和任务流程。
 
