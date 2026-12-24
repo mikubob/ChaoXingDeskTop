@@ -128,6 +128,10 @@ class MatchingAndJudgementTest(unittest.TestCase):
         self.assertIsNotNone(m2)
         self.assertEqual({k for k, _ in m2.pairs}, {"A", "C"})
 
+        m_hash = match_choices("需求牵引#\n改革攻坚#", [("A", "需求牵引"), ("B", "改革攻坚")], "multiple")
+        self.assertIsNotNone(m_hash)
+        self.assertEqual({k for k, _ in m_hash.pairs}, {"A", "B"})
+
         m3 = match_choices("A. 情感需要\nC. 角色设定；任务拆解", pairs, "multiple")
         self.assertIsNotNone(m3)
         self.assertEqual({k for k, _ in m3.pairs}, {"A", "C"})

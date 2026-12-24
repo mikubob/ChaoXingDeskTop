@@ -168,27 +168,37 @@ def match_choices(answer, pairs, kind, fuzzy=True, threshold=.92, margin=.08):
             merged = match_part(''.join(fragments), pairs, False, threshold, margin)
             if merged and merged.mode != 'letter':
                 return merged
+    def _resolve_parts(candidates):
+        if not candidates:
+            return None
+        found, modes, scores = [], [], []
+        for part in candidates:
+            match = match_part(part, pairs, fuzzy, threshold, margin)
+            if match is None:
+                return None  # Never return a partially matched multiple-choice answer.
+            found.extend(match.pairs)
+            modes.append(match.mode)
+            scores.append(match.score)
+        unique = dict(found)
+        if not unique or (kind == 'single' and len(unique) != 1):
+            return None
+        return ChoiceMatch(list(unique.items()), 'fuzzy' if 'fuzzy' in modes else 'formatted', min(scores))
+
     if kind == 'single':
-        parts = [body]
-    else:
-        # 优先仅按换行分段，避免把含分号或井号的完整多选选项误拆开。
-        lines = [p.strip() for p in body.splitlines() if p.strip()]
-        parts = lines if len(lines) > 1 else [p.strip() for p in re.split(r'[#|;；]', body) if p.strip()]
-        if len(parts) == 1:
-            # Only split alternative delimiters when the whole answer isn't an option.
-            parts = [p.strip() for p in re.split(r'[,，、]', body) if p.strip()]
-    found, modes, scores = [], [], []
-    for part in parts:
-        match = match_part(part, pairs, fuzzy, threshold, margin)
-        if match is None:
-            return None  # Never return a partially matched multiple-choice answer.
-        found.extend(match.pairs)
-        modes.append(match.mode)
-        scores.append(match.score)
-    unique = dict(found)
-    if not unique or (kind == 'single' and len(unique) != 1):
-        return None
-    return ChoiceMatch(list(unique.items()), 'fuzzy' if 'fuzzy' in modes else 'formatted', min(scores))
+        return _resolve_parts([body])
+
+    # 优先仅按换行分段，避免把含分号或井号的完整多选选项误拆开；
+    # 若行尾混带 # / | / ; 分隔符（如 "需求牵引#\n改革攻坚#"），再回退到标准多分隔符切分。
+    lines = [p.strip() for p in body.splitlines() if p.strip()]
+    if len(lines) > 1:
+        matched = _resolve_parts(lines)
+        if matched is not None:
+            return matched
+    parts = [p.strip() for p in re.split(r'[\n#|;；]', body) if p.strip()]
+    if len(parts) == 1:
+        # Only split alternative delimiters when the whole answer isn't an option.
+        parts = [p.strip() for p in re.split(r'[,，、]', body) if p.strip()]
+    return _resolve_parts(parts)
 
 
 def result_options(value):
