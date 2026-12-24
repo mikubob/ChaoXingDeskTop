@@ -1,6 +1,6 @@
 # 桌面版使用与开发指南
 
-**版本：0.7.0（v0.7.0-rebuild）** · Windows 10 / 11 x64 · Python 后台 + WinUI 3 原生界面 · GPL-3.0
+**版本：0.7.1** · Windows 10 / 11 x64 · Python 后台 + WinUI 3 原生界面 · GPL-3.0
 
 [项目首页](../README.md) · [下载已发布的安装包](https://github.com/mikubob/ChaoXingDeskTop/releases) · [第三方声明](THIRD_PARTY_NOTICES.md)
 

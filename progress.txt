@@ -62,3 +62,5 @@
 2026-12-22 00:59（北京时间） | 修复 1.3.1.2 剩余两类问题：1）在 api/decode.py 与 chaoxing_desktop/discussion.py 中对齐 documentJob.js/checkJobFinish，将已关联服务端附件、带真实 jobid 且平台移除 job=true 的已完成讨论识别为 server_finished=true 直接跳过并记为 confirmed；2）在 chaoxing_desktop/activity.py 中优化自评/习惯类问卷 AI 提示词、JSON 解析（支持 json_mode、整数 ID、遗漏题目重试）并保留真实失败原因，且不再复用含未解决题目的旧 draft 草稿；73 项离线单测全部通过，并实课核实 1.3.1.2 讨论卡 server_finished=True。
 
 2026-12-22 01:22（北京时间） | 修复 HTML 课程题干/选项字面 <img>/<IMG>/<img src="pic1.gif"> 被 text.py 误判为缺图源图片的问题，并在 api/decode.py、chaoxing_desktop/answers.py 与 api/base.py 中新增除图片外非图片附件（rar/zip/文档/音视频/iframe 等，忽略空 p.attach 与文件类型小图标）检测，统一标记待处理且原因为「有不支持的附件」（跳过缓存/题库/AI/人工/随机并仅暂存不交卷）；75 项离线单测通过，《网页设计与制作》14 个未完成章节只读验证 37 题正常解析、13 题附件拦截、0 缺图源报错。
+
+2026-12-24 15:57（北京时间） | 准备 0.7.1 正式版：更新版本号至 0.7.1，在 build_installer.py 补充 0.7.0 源码包覆盖升级清理并同步 README 版本说明；33 项锁定依赖与 75 项离线单测全部通过。
