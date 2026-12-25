@@ -709,7 +709,8 @@ class Chaoxing:
         return None
 
     def study_video(self, _course, _job, _job_info, _speed: float = 1.0,
-                    _type: Literal["Video", "Audio"] = "Video") -> StudyResult:
+                    _type: Literal["Video", "Audio"] = "Video",
+                    speed_getter=None) -> StudyResult:
         _session = SessionManager.get_session()
 
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
@@ -735,8 +736,9 @@ class Chaoxing:
         last_iter = time.monotonic()
         next_report_at = last_iter
 
+        active_speed = float(speed_getter()) if callable(speed_getter) else float(_speed)
         logger.info("开始任务: {}, 类型: {}, 总时长: {}s, 已进行: {}s, 倍速: {}, 上报间隔: {}s",
-                    _job['name'], _type, duration, play_time, _speed, report_interval)
+                    _job['name'], _type, duration, play_time, active_speed, report_interval)
         def report_media(verified=False):
             callback = getattr(self, 'desktop_media_progress', None)
             if callback:
@@ -752,11 +754,16 @@ class Chaoxing:
 
         while True:
             checkpoint(self, cancel_only=True)
+            if callable(speed_getter):
+                latest_speed = float(speed_getter())
+                if latest_speed != active_speed:
+                    logger.info("媒体倍速已动态调整：{} -> {}（{}）", active_speed, latest_speed, _job['name'])
+                    active_speed = latest_speed
             now = time.monotonic()
             # Preserve the recorded position for the first report. Subsequent
             # updates include request time, just as playback continues during IO.
             if not first_report:
-                play_time = min(duration, play_time + (now - last_iter) * _speed)
+                play_time = min(duration, play_time + (now - last_iter) * active_speed)
             last_iter = now
             at_end = play_time >= duration
             if now >= next_report_at or (at_end and not end_reported):
@@ -958,22 +965,20 @@ class Chaoxing:
                 f"无效响应 (Code: {getattr(_resp, 'status_code', 'Unknown')}), 重试中...")
             raise RuntimeError(f"请求返回无效数据 (Code: {_resp.status_code})")
 
-        # 章节检测最大重做次数（答错后收集错误反馈并重新提交，直到全对）
-        # work_redo_enabled=false 时为单轮模式: 提交+检查+报告成绩, 不自动重做(适用于只允许作答一次的课程)
-        if bool(self.kwargs.get("work_redo_enabled", False)):
-            try:
-                max_retries = max(1, int(self.kwargs.get("work_max_retries", 3)))
-            except (TypeError, ValueError):
-                max_retries = 3
-        else:
-            max_retries = 0
-        query_delay = self.kwargs.get("query_delay", 0)
+        def _current_redo_limit():
+            if bool(self.kwargs.get("work_redo_enabled", False)):
+                try:
+                    return max(1, int(self.kwargs.get("work_max_retries", 3)))
+                except (TypeError, ValueError):
+                    return 3
+            return 0
+
+        refresh_config = getattr(self, 'desktop_refresh_work_config', None)
         feedback_history = None
         last_submitted_score = None
         guard = self.desktop_quiz_guard
         context = getattr(self, 'desktop_media_context', None)
         job_number = getattr(context, 'job_number', None)
-        submit_enabled = self.tiku.get_submit_params() == ''
         previous = None
         draft_only = False
 
@@ -985,9 +990,18 @@ class Chaoxing:
                 context.quiz_issue = dict(reason=prefix + reason, unknown=unknown)
             return StudyResult.PENDING
 
-        for attempt in range(max_retries + 1):
+        attempt = 0
+        while True:
             checkpoint(self)
+            if callable(refresh_config):
+                refresh_config()
+            max_retries = _current_redo_limit()
+            query_delay = self.kwargs.get("query_delay", 0)
+            submit_enabled = self.tiku.get_submit_params() == ''
             if attempt > 0:
+                if attempt > max_retries:
+                    logger.warning("章节检测重做上限已动态调低，保留上一轮成绩。")
+                    return StudyResult.SUCCESS
                 logger.warning(
                     f"章节检测重做第 {attempt}/{max_retries} 轮，携带上一轮错误反馈重新作答")
                 time.sleep(2)
@@ -1034,6 +1048,11 @@ class Chaoxing:
             random_answers = 0
             if hasattr(self.tiku, 'set_context'):
                 self.tiku.set_context(attempt=attempt)
+            if callable(refresh_config):
+                refresh_config()
+            query_delay = self.kwargs.get("query_delay", 0)
+            random_fallback_enabled = bool(getattr(self.tiku, "RANDOM_FALLBACK", False))
+            cover_rate_threshold = self.tiku.COVER_RATE * 100
             # A dict form cannot represent colliding keys from different
             # questions. Reject the complete affected layouts before adoption.
             owners = {}
@@ -1151,7 +1170,7 @@ class Chaoxing:
             elif not submit_enabled:
                 questions["pyFlag"] = "1"
                 logger.info("测验自动提交已关闭，本次仅保存。可在「题库与 AI → 答案处理」开启自动提交。")
-            elif filled_answers == total_questions and (cover_rate >= self.tiku.COVER_RATE * 100 or getattr(self.tiku, "RANDOM_FALLBACK", False)):
+            elif filled_answers == total_questions and (cover_rate >= cover_rate_threshold or random_fallback_enabled):
                 questions["pyFlag"] = ""
             else:
                 questions["pyFlag"] = "1"
@@ -1246,6 +1265,9 @@ class Chaoxing:
                 return StudyResult.SUCCESS
 
             # 7. 未全对：收集错误反馈，进入下一轮重做
+            if callable(refresh_config):
+                refresh_config()
+            max_retries = _current_redo_limit()
             feedback_history = result_info.get("feedback", [])
             wrong_count = len(feedback_history)
             if previous is not None or attempt >= max_retries:
@@ -1258,10 +1280,7 @@ class Chaoxing:
                 f"已将错误反馈给AI，准备重新作答提交 (第 {attempt + 1}/{max_retries + 1} 轮)"
             )
             last_submitted_score = score
-
-        # 达到最大重试次数仍未全对
-        logger.error(f"章节检测重试 {max_retries + 1} 次仍未全部正确，请人工检查处理")
-        return StudyResult.ERROR
+            attempt += 1
 
     def _check_work_result(self, _session, _course, _job, _job_info, questions) -> Optional[dict]:
         """

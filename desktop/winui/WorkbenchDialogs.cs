@@ -33,7 +33,7 @@ public sealed partial class MainWindow
                     // Navigation may still be revealing the destination page.
                     // Focus only after the transition has made it visible.
                     while (contentAnimations.ContainsKey(PageHost)) await Task.Delay(16);
-                    input.IsEnabled = !Busy;
+                    input.IsEnabled = CanEditField(section, key);
                     input.StartBringIntoView();
                     input.Focus(FocusState.Programmatic);
                 });

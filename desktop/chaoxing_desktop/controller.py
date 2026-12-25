@@ -34,6 +34,8 @@ class Controller(QObject):
         self._protocol_failed = False
         self.payload = {}
         self.active = False
+        self._started = False
+        self._pending_commands = []
         self.stopping = False
         self.paused = False
         self.run_id = ''
@@ -63,6 +65,8 @@ class Controller(QObject):
         self._exit_code = None
         self._protocol_failed = False
         self.stopping = False
+        self._started = False
+        self._pending_commands = []
         self.active = True
         self.busy_changed.emit(True)
         if getattr(sys, "frozen", False):
@@ -77,6 +81,17 @@ class Controller(QObject):
     def on_started(self):
         self.process.write((json.dumps(self.payload, ensure_ascii=False) + "\n").encode("utf-8"))
         self.payload = {}  # do not retain secrets after transmission
+        self._started = True
+        pending, self._pending_commands = self._pending_commands, []
+        for frame in pending:
+            self.process.write(frame)
+
+    def _send_control(self, message):
+        frame = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        if self._started:
+            self.process.write(frame)
+        else:
+            self._pending_commands.append(frame)
 
     def read_output(self):
         # Read and parse in bounded batches so the GUI can render and stop a
@@ -217,17 +232,32 @@ class Controller(QObject):
 
     def reply(self, answer="", cancel=False):
         if self.active and not self.stopping:
-            self.process.write((json.dumps({"command": "cancel" if cancel else "reply", "request_id": self.request_id, "answer": answer, "cancel": cancel}, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._send_control({"command": "cancel" if cancel else "reply", "request_id": self.request_id, "answer": answer, "cancel": cancel})
 
     def pause(self):
         if self.active and not self.stopping:
             self.paused = not self.paused
-            self.process.write((json.dumps({'command': 'pause' if self.paused else 'resume'}) + '\n').encode('utf-8'))
+            self._send_control({'command': 'pause' if self.paused else 'resume'})
+
+    def update_config(self, config):
+        if self.active and not self.stopping:
+            self._send_control({'command': 'update_config', 'config': config})
+
+    def set_course_override(self, course_id, clazz_id, overrides):
+        if self.active and not self.stopping:
+            self._send_control({
+                'command': 'set_course_override',
+                'courseId': str(course_id),
+                'clazzId': str(clazz_id),
+                'overrides': overrides or {},
+            })
 
     def stop(self):
         if self.active and not self.stopping:
             self.stopping = True
-            self.process.write(b'{"command":"cancel"}\n')
+            self._pending_commands.clear()
+            if self._started:
+                self.process.write(b'{"command":"cancel"}\n')
             self._kill_timer.start(3000)
 
     def on_finished(self, code, _status):
@@ -244,6 +274,8 @@ class Controller(QObject):
         self._drain_timer.stop()
         self.buffer.clear()
         self.active = False
+        self._started = False
+        self._pending_commands.clear()
         self.payload = {}
         self.busy_changed.emit(False)
         self.finished.emit(code)
@@ -253,6 +285,8 @@ class Controller(QObject):
             remove_image_cache(self.image_cache_dir)
             self.image_cache_dir = None
             self.active = False
+            self._started = False
+            self._pending_commands.clear()
             self.payload = {}
             self.event.emit({"type": "error", "message": "后台无法启动，请确认软件目录完整且未被隔离。"})
             self.busy_changed.emit(False)

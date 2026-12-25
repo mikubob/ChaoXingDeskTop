@@ -11,7 +11,6 @@ namespace ChaoxingDesktop;
 public sealed partial class MainWindow
 {
     private readonly ConditionalWeakTable<FrameworkElement, object> motionAttached = new();
-    private static TransitionCollection LayoutTransitions() => new() { new RepositionThemeTransition() };
 
     private void AttachInteractionMotion(DependencyObject root)
     {

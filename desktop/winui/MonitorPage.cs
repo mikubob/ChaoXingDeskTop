@@ -3,6 +3,8 @@ using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.ApplicationModel.DataTransfer;
@@ -154,6 +156,7 @@ public sealed partial class MainWindow
             if (args.NewSize.Height < args.PreviousSize.Height && taskCourses.SelectedItem is RecordRow selected)
                 taskCourses.ScrollIntoView(selected);
         };
+        taskCourses.ContextRequested += TaskCourseContextRequested;
         coursePane.Background = ThemeBrush("SurfaceBrush");
         coursePane.CornerRadius = new CornerRadius(8);
         coursePane.Margin = new Thickness(0, 0, 12, 0);
@@ -201,6 +204,389 @@ public sealed partial class MainWindow
         SyncRows("taskCourses", taskCourses, rows);
         if (rows.Count > 0 && taskCourses.SelectedIndex < 0) taskCourses.SelectedIndex = 0;
         ShowCourseTasks(taskList);
+    }
+
+    private void TaskCourseContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        RecordRow? row = null;
+        FrameworkElement? anchor = null;
+        for (DependencyObject? cur = e.OriginalSource as DependencyObject; cur != null && cur != taskCourses; cur = VisualTreeHelper.GetParent(cur))
+        {
+            if (cur is ListViewItem item)
+            {
+                row = item.Content as RecordRow;
+                anchor = item;
+                break;
+            }
+            if (cur is FrameworkElement el && el.Tag is RecordRow tagged)
+            {
+                row = tagged;
+                anchor = el;
+                break;
+            }
+        }
+        if (row == null && taskCourses.SelectedItem is RecordRow selected)
+        {
+            row = selected;
+            anchor = taskCourses.ContainerFromItem(selected) as FrameworkElement ?? taskCourses;
+        }
+        if (row == null || J.S(row.Data, "id") == "all") return;
+        string courseId = J.S(row.Data, "courseId");
+        string clazzId = J.S(row.Data, "clazzId");
+        string title = J.S(row.Data, "title");
+        if (courseId.Length == 0 || clazzId.Length == 0) return;
+
+        e.Handled = true;
+        var flyout = new MenuFlyout();
+        var editItem = new MenuFlyoutItem
+        {
+            Text = RunActive ? "临时修改本课本次运行配置…" : "临时修改本课运行配置（仅运行中可用）",
+            IsEnabled = RunActive,
+            Icon = new FontIcon { Glyph = "\uE713" },
+        };
+        editItem.Click += (_, _) => EnqueueDialog(() => ShowCourseOverrideDialog(courseId, clazzId, title));
+        flyout.Items.Add(editItem);
+
+        if (J.I(row.Data, "overrideCount") > 0)
+        {
+            var clearItem = new MenuFlyoutItem
+            {
+                Text = "恢复跟随全局配置",
+                IsEnabled = RunActive,
+                Icon = new FontIcon { Glyph = "\uE7A7" },
+            };
+            clearItem.Click += async (_, _) => await Call("clearCourseOverride", courseId, clazzId);
+            flyout.Items.Add(clearItem);
+        }
+
+        var target = anchor ?? taskCourses;
+        if (e.TryGetPosition(target, out var point))
+            flyout.ShowAt(target, new FlyoutShowOptions { Position = point });
+        else
+            flyout.ShowAt(target);
+    }
+
+    internal async Task ShowCourseOverrideDialog(string courseId, string clazzId, string fallbackTitle)
+    {
+        var state = await Call("getCourseOverride", courseId, clazzId);
+        if (state == null) return;
+        string courseTitle = J.S(state, "title", fallbackTitle);
+        string accountLabel = J.S(state, "accountLabel", "当前账号");
+        bool demo = J.B(state, "demo");
+        var existingOverrides = state["overrides"] as JsonObject ?? new JsonObject();
+        var globalValues = state["globalValues"] as JsonObject ?? new JsonObject();
+
+        var formStack = Column();
+        formStack.Children.Add(Text("仅对本次运行中的该课程生效，不修改全局设置，任务结束后自动恢复。", 12, true));
+        var feedback = new InfoBar { IsOpen = false, IsClosable = false };
+
+        var getters = new Dictionary<(string Section, string Key), (Control Input, Func<string?> Getter)>();
+        var deps = new Dictionary<(string Section, string Key), (string DepSection, string DepKey, string DepVal)>();
+        var resetters = new List<Action>();
+        var depUpdaters = new List<Action>();
+        bool awaitingWriteConfirm = false;
+
+        ContentDialog? dialog = null;
+
+        bool IsFieldAvailable(string section, string key)
+        {
+            var current = (section, key);
+            for (int depth = 0; depth < 8 && deps.TryGetValue(current, out var dep); depth++)
+            {
+                string val = RawEffectiveValue(dep.DepSection, dep.DepKey);
+                if (!val.Equals(dep.DepVal, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                current = (dep.DepSection, dep.DepKey);
+            }
+            return true;
+        }
+
+        string RawEffectiveValue(string section, string key)
+        {
+            if (getters.TryGetValue((section, key), out var entry))
+            {
+                var raw = entry.Getter();
+                if (!string.IsNullOrWhiteSpace(raw)) return raw.Trim();
+            }
+            return J.S(globalValues[section], key);
+        }
+
+        void MarkEdited()
+        {
+            if (awaitingWriteConfirm)
+            {
+                awaitingWriteConfirm = false;
+                if (dialog != null) dialog.PrimaryButtonText = "应用到本课";
+                feedback.IsOpen = false;
+            }
+            foreach (var update in depUpdaters) update();
+        }
+
+        string EffectiveValue(string section, string key)
+        {
+            if (!IsFieldAvailable(section, key))
+                return J.S(globalValues[section], key);
+            return RawEffectiveValue(section, key);
+        }
+
+        string InitialEffectiveValue(string section, string key)
+        {
+            string existing = J.S(existingOverrides[section], key);
+            return existing.Length > 0 ? existing : J.S(globalValues[section], key);
+        }
+
+        foreach (var group in J.A(backend.State["courseOverrideSchema"]))
+        {
+            var groupPanel = Column();
+            groupPanel.Spacing = 10;
+            groupPanel.Children.Add(Text(J.S(group, "title"), 15));
+            if (J.S(group, "description") is { Length: > 0 } desc)
+                groupPanel.Children.Add(Text(desc, 12, true));
+
+            var grid = new Grid { ColumnSpacing = 18, RowSpacing = 12 };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var specList = J.A(group["fields"]).ToArray();
+            for (int r = 0; r < (specList.Length + 1) / 2; r++)
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            for (int i = 0; i < specList.Length; i++)
+            {
+                var spec = specList[i];
+                string title = J.S(spec, "title");
+                string section = J.S(spec, "section");
+                string key = J.S(spec, "key");
+                string kind = J.S(spec, "kind");
+                string globalRaw = J.S(globalValues[section], key);
+                string existingRaw = J.S(existingOverrides[section], key);
+
+                Control input;
+                var fieldPanel = Column();
+                fieldPanel.Spacing = 4;
+
+                if (kind == "bool")
+                {
+                    string globalLabel = globalRaw.Equals("true", StringComparison.OrdinalIgnoreCase) ? "已启用" : "已关闭";
+                    var choices = new[]
+                    {
+                        new ChoiceItem($"跟随全局（当前：{globalLabel}）", ""),
+                        new ChoiceItem("启用", "true"),
+                        new ChoiceItem("关闭", "false"),
+                    };
+                    var combo = new ComboBox
+                    {
+                        Header = title,
+                        ItemsSource = choices,
+                        DisplayMemberPath = "Label",
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        SelectedItem = choices.FirstOrDefault(c => c.Value.Equals(existingRaw, StringComparison.OrdinalIgnoreCase)) ?? choices[0],
+                    };
+                    AutomationProperties.SetName(combo, title);
+                    combo.SelectionChanged += (_, _) => MarkEdited();
+                    getters[(section, key)] = (combo, () => (combo.SelectedItem as ChoiceItem)?.Value ?? "");
+                    resetters.Add(() => combo.SelectedItem = choices[0]);
+                    input = combo;
+                }
+                else if (kind == "choice")
+                {
+                    var rawChoices = J.A(spec["choices"]).Select(n => new ChoiceItem(J.S(n, "label"), J.S(n, "value"))).ToArray();
+                    string globalLabel = rawChoices.FirstOrDefault(c => c.Value == globalRaw)?.Label ?? globalRaw;
+                    var choices = new[] { new ChoiceItem($"跟随全局（当前：{globalLabel}）", "") }.Concat(rawChoices).ToArray();
+                    var combo = new ComboBox
+                    {
+                        Header = title,
+                        ItemsSource = choices,
+                        DisplayMemberPath = "Label",
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        SelectedItem = choices.FirstOrDefault(c => c.Value == existingRaw) ?? choices[0],
+                    };
+                    AutomationProperties.SetName(combo, title);
+                    combo.SelectionChanged += (_, _) => MarkEdited();
+                    getters[(section, key)] = (combo, () => (combo.SelectedItem as ChoiceItem)?.Value ?? "");
+                    resetters.Add(() => combo.SelectedItem = choices[0]);
+                    input = combo;
+                }
+                else
+                {
+                    var box = new TextBox
+                    {
+                        Header = title,
+                        Text = existingRaw,
+                        PlaceholderText = $"跟随全局（当前：{globalRaw}）",
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                    };
+                    AutomationProperties.SetName(box, title);
+                    box.TextChanged += (_, _) => MarkEdited();
+                    getters[(section, key)] = (box, () => box.Text.Trim());
+                    resetters.Add(() => box.Text = "");
+                    input = box;
+                }
+
+                fieldPanel.Children.Add(input);
+                if (kind is "integer" or "number")
+                    fieldPanel.Children.Add(Text($"范围：{J.S(spec, "low")}–{J.S(spec, "high")}（留空跟随全局）", 11, true));
+
+                if (spec["depends"] is JsonObject dep && J.S(dep, "key") != "")
+                {
+                    string depSection = J.S(dep, "section");
+                    string depKey = J.S(dep, "key");
+                    string depVal = J.S(dep, "value");
+                    deps[(section, key)] = (depSection, depKey, depVal);
+                    var reason = Text(J.S(dep, "reason"), 11, true);
+                    fieldPanel.Children.Add(reason);
+                    depUpdaters.Add(() =>
+                    {
+                        bool available = IsFieldAvailable(section, key);
+                        input.IsEnabled = available;
+                        reason.Visibility = !available && reason.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    });
+                }
+
+                grid.Children.Add(fieldPanel);
+                Grid.SetRow(fieldPanel, i / 2);
+                Grid.SetColumn(fieldPanel, i % 2);
+            }
+
+            groupPanel.Children.Add(grid);
+            formStack.Children.Add(Card(groupPanel));
+        }
+
+        foreach (var update in depUpdaters) update();
+
+        var scroll = Scroll(formStack);
+        scroll.VerticalScrollMode = ScrollMode.Enabled;
+        scroll.Padding = new Thickness(0, 0, 14, 0);
+        void FitDialogScroll() => scroll.MaxHeight = Math.Clamp(Root.ActualHeight - 240, 260, 560);
+        FitDialogScroll();
+        SizeChangedEventHandler onRootResized = (_, _) => FitDialogScroll();
+        Root.SizeChanged += onRootResized;
+
+        var body = new Grid
+        {
+            RowSpacing = 10,
+            MinWidth = Math.Min(620, Math.Max(480, Root.ActualWidth - 160)),
+        };
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.Children.Add(scroll);
+        body.Children.Add(feedback);
+        Grid.SetRow(feedback, 1);
+
+        dialog = Dialog($"临时运行配置 · {courseTitle}", body, "取消");
+        dialog.PrimaryButtonText = "应用到本课";
+        dialog.SecondaryButtonText = "恢复跟随全局";
+        dialog.DefaultButton = ContentDialogButton.Primary;
+
+        JsonObject BuildOverridePayload()
+        {
+            var payload = new JsonObject();
+            foreach (var ((section, key), entry) in getters)
+            {
+                // 跳过因依赖未满足而被禁用的控件，避免悄悄写入隐藏的自动提交开关。
+                if (!entry.Input.IsEnabled) continue;
+                var value = entry.Getter();
+                if (string.IsNullOrWhiteSpace(value)) continue;
+                if (payload[section] is not JsonObject sec)
+                {
+                    sec = new JsonObject();
+                    payload[section] = sec;
+                }
+                sec[key] = value.Trim();
+            }
+            return payload;
+        }
+
+        List<string> NewlyEnabledWrites()
+        {
+            if (demo) return [];
+            var newly = new List<string>();
+            bool Eq(string val) => val.Equals("true", StringComparison.OrdinalIgnoreCase);
+            if (!Eq(InitialEffectiveValue("tiku", "submit")) && Eq(EffectiveValue("tiku", "submit")))
+                newly.Add("测验自动提交");
+            bool discBefore = Eq(InitialEffectiveValue("discussion", "enabled")) && Eq(InitialEffectiveValue("discussion", "auto_submit"));
+            bool discAfter = Eq(EffectiveValue("discussion", "enabled")) && Eq(EffectiveValue("discussion", "auto_submit"));
+            if (!discBefore && discAfter)
+                newly.Add("讨论自动发布");
+            bool actBefore = Eq(InitialEffectiveValue("activity", "enabled")) && Eq(InitialEffectiveValue("activity", "auto_submit"));
+            bool actAfter = Eq(EffectiveValue("activity", "enabled")) && Eq(EffectiveValue("activity", "auto_submit"));
+            if (!actBefore && actAfter)
+                newly.Add("投票／问卷自动提交");
+            return newly;
+        }
+
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            if (!RunActive)
+            {
+                feedback.Severity = InfoBarSeverity.Warning;
+                feedback.Message = "当前任务已结束，无法应用本次临时配置。";
+                feedback.IsOpen = true;
+                feedback.StartBringIntoView();
+                return;
+            }
+            var newlyWrites = NewlyEnabledWrites();
+            if (newlyWrites.Count > 0 && !awaitingWriteConfirm)
+            {
+                awaitingWriteConfirm = true;
+                dialog.PrimaryButtonText = "确认启用并应用";
+                feedback.Severity = InfoBarSeverity.Warning;
+                feedback.Message = $"将为「{courseTitle}」（账号：{accountLabel}）临时开启：{string.Join("、", newlyWrites)}。确认后仅对本课后续任务向平台提交，不影响其他课程和全局设置。";
+                feedback.IsOpen = true;
+                feedback.StartBringIntoView();
+                return;
+            }
+            var deferral = args.GetDeferral();
+            try
+            {
+                var payload = BuildOverridePayload();
+                await backend.Call("setCourseOverride", [courseId, clazzId, payload]);
+                dialog.Hide();
+            }
+            catch (Exception ex)
+            {
+                awaitingWriteConfirm = false;
+                dialog.PrimaryButtonText = "应用到本课";
+                feedback.Severity = InfoBarSeverity.Error;
+                feedback.Message = ex.Message;
+                feedback.IsOpen = true;
+                feedback.StartBringIntoView();
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+
+        dialog.SecondaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            if (!RunActive)
+            {
+                dialog.Hide();
+                return;
+            }
+            var deferral = args.GetDeferral();
+            try
+            {
+                await backend.Call("clearCourseOverride", [courseId, clazzId]);
+                foreach (var reset in resetters) reset();
+                dialog.Hide();
+            }
+            catch (Exception ex)
+            {
+                feedback.Severity = InfoBarSeverity.Error;
+                feedback.Message = ex.Message;
+                feedback.IsOpen = true;
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+
+        try { await ShowModal(dialog); }
+        finally { Root.SizeChanged -= onRootResized; }
     }
 
     private void ShowCourseTasks(ListView list)
@@ -626,7 +1012,9 @@ public sealed partial class MainWindow
 
     private void RefreshRecords(string name, ListView list)
     {
-        string signature = backend.State[name]?.ToJsonString() ?? "[]";
+        string signature = name == "tasks"
+            ? (backend.State[name]?.ToJsonString() ?? "[]") + "|" + (backend.State["taskCourses"]?.ToJsonString() ?? "[]") + "|" + Value("common", "course_jobs")
+            : (backend.State[name]?.ToJsonString() ?? "[]");
         if (listSignatures.GetValueOrDefault(name) == signature) return;
         listSignatures[name] = signature;
         if (name == "tasks")

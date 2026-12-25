@@ -74,7 +74,7 @@ public sealed partial class MainWindow
             await Call("fetchCourses");
         }, true);
         passwordLogin.VerticalAlignment = VerticalAlignment.Bottom;
-        var passwordForm = new Grid { ColumnSpacing = 8, ChildrenTransitions = LayoutTransitions() };
+        var passwordForm = new Grid { ColumnSpacing = 8 };
         passwordForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         passwordForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         passwordForm.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -215,10 +215,18 @@ public sealed partial class MainWindow
         await Call("selectCourse", J.S(row.Data, "courseId"), J.S(row.Data, "clazzId"), !row.Selected);
     }
 
+    private void RegisterFieldControl(Control input, string section, string key)
+    {
+        if (hotEditableFields.Contains(section + "." + key))
+            hotControls.Add((input, section, key));
+        else
+            idleControls.Add(input);
+    }
+
     private TextBox BoundText(string title, string section, string key, bool multiline = false)
     {
         var input = new TextBox { Header = title, Text = Value(section, key), HorizontalAlignment = HorizontalAlignment.Stretch, AcceptsReturn = multiline, TextWrapping = multiline ? TextWrapping.Wrap : TextWrapping.NoWrap, MinHeight = multiline ? 130 : 38 };
-        AutomationProperties.SetName(input, title); fields[section + "." + key] = input; idleControls.Add(input);
+        AutomationProperties.SetName(input, title); fields[section + "." + key] = input; RegisterFieldControl(input, section, key);
         input.TextChanged += async (_, _) => { if (!refreshing) await Call("setValue", section, key, input.Text); };
         refreshers.Add(() => { if (!correctingFields.Contains(section + "." + key) && input.FocusState == FocusState.Unfocused && input.Text != Value(section, key)) input.Text = Value(section, key); });
         return input;
@@ -226,7 +234,7 @@ public sealed partial class MainWindow
     private PasswordBox BoundPassword(string title, string section, string key)
     {
         var input = new PasswordBox { Header = title, Password = Value(section, key), HorizontalAlignment = HorizontalAlignment.Stretch };
-        AutomationProperties.SetName(input, title); fields[section + "." + key] = input; idleControls.Add(input);
+        AutomationProperties.SetName(input, title); fields[section + "." + key] = input; RegisterFieldControl(input, section, key);
         input.PasswordChanged += async (_, _) => { if (!refreshing) await Call("setValue", section, key, input.Password); };
         refreshers.Add(() => { if (input.FocusState == FocusState.Unfocused && input.Password != Value(section, key)) input.Password = Value(section, key); });
         return input;
@@ -236,7 +244,7 @@ public sealed partial class MainWindow
         var input = new ToggleSwitch { Header = title, IsOn = Value(section, key).Equals("true", StringComparison.OrdinalIgnoreCase), OnContent = "已启用", OffContent = "已关闭" };
         string fieldId = section + "." + key;
         fields[fieldId] = input;
-        idleControls.Add(input);
+        RegisterFieldControl(input, section, key);
         string? confirmation = fieldId switch
         {
             "tiku.submit" => "运行所选真实课程时，填完的章节测验将提交到平台，可能包含随机答案。",
@@ -249,12 +257,31 @@ public sealed partial class MainWindow
         {
             if (refreshing || resetting) return;
             bool enable = input.IsOn;
-            if (enable && confirmation != null)
+            string? effectiveConfirm = confirmation;
+            if (enable && effectiveConfirm == null && RunActive)
+            {
+                if (fieldId == "discussion.enabled" && (Value("discussion", "auto_submit").Equals("true", StringComparison.OrdinalIgnoreCase) || J.B(Summary, "courseDiscussionAutoSubmit")))
+                    effectiveConfirm = "全局或部分课程的讨论自动发布已开启；启用讨论任务处理后，生成的回复将发布到对应真实课程的讨论区。";
+                else if (fieldId == "activity.enabled" && (Value("activity", "auto_submit").Equals("true", StringComparison.OrdinalIgnoreCase) || J.B(Summary, "courseActivityAutoSubmit")))
+                    effectiveConfirm = "全局或部分课程的投票／问卷自动提交已开启；启用处理后，通过整卷校验的答案将提交到对应真实课程。";
+            }
+            if (enable && effectiveConfirm != null)
             {
                 resetting = true;
                 input.IsOn = false;
                 resetting = false;
-                if (!await Confirm(title + "？", confirmation + "首次按新策略开始时，会显示当前账号及所选课程数量供确认。", "启用自动提交")) return;
+                string body = effectiveConfirm;
+                if (RunActive)
+                {
+                    string accountLabel = J.B(Summary, "demo") ? "离线演示" : (accounts?.SelectedItem is AccountItem active ? active.Display : "当前账号");
+                    int courseCount = J.A(backend.State["taskCourses"]).Count();
+                    body += $"\n\n当前有任务正在运行（账号：{accountLabel}，涉及 {courseCount} 门课程）。确认后将立即对本轮后续任务生效（已单独覆盖该项的课程除外）。";
+                }
+                else
+                {
+                    body += "首次按新策略开始时，会显示当前账号及所选课程数量供确认。";
+                }
+                if (!await Confirm(title + "？", body, RunActive ? "确认启用并立即生效" : "启用自动提交")) return;
             }
             await Call("setValue", section, key, enable ? "true" : "false");
         };
@@ -273,7 +300,7 @@ public sealed partial class MainWindow
                 content.Children.Add(headerAction != null && stack.Children.Count == 0 ? StretchRow(title, headerAction) : title);
             }
             if (J.S(group, "description") is { Length: > 0 } description) content.Children.Add(Text(description, 12, true));
-            var form = new Grid { ColumnSpacing = 28, RowSpacing = 18, ChildrenTransitions = LayoutTransitions() };
+            var form = new Grid { ColumnSpacing = 28, RowSpacing = 18 };
             foreach (var spec in J.A(group["fields"])) { fieldGroups[J.S(spec, "section") + "." + J.S(spec, "key")] = name; form.Children.Add(BuildField(spec)); }
             void Arrange()
             {
@@ -304,7 +331,7 @@ public sealed partial class MainWindow
             AutomationProperties.SetName(combo, title);
             combo.SelectionChanged += async (_, _) => { if (!refreshing && combo.SelectedItem is ChoiceItem choice) await Call("setValue", section, key, choice.Value); };
             refreshers.Add(() => combo.SelectedItem = choices.FirstOrDefault(n => n.Value == Value(section, key)));
-            fields[section + "." + key] = combo; idleControls.Add(combo); input = combo;
+            fields[section + "." + key] = combo; RegisterFieldControl(combo, section, key); input = combo;
         }
         else input = BoundText(title, section, key, kind == "multiline");
         // Keep raw numeric text, including incomplete edits, in the shared
@@ -341,7 +368,7 @@ public sealed partial class MainWindow
             {
                 bool available = correctingFields.Contains(fieldId) || Value(J.S(dependency, "section"), J.S(dependency, "key"))
                     .Equals(J.S(dependency, "value"), StringComparison.OrdinalIgnoreCase);
-                input.IsEnabled = !Busy && available;
+                input.IsEnabled = CanEditField(section, key) && available;
                 reason.Visibility = !available && reason.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             });
         }
@@ -373,13 +400,15 @@ public sealed partial class MainWindow
         foreach (var provider in J.A(backend.State["providers"]))
         {
             string key = J.S(provider, "key"), title = J.S(provider, "title"), secret = J.S(provider, "secret");
-            var enabled = new ToggleSwitch { Header = title, IsOn = J.B(provider, "enabled") }; idleControls.Add(enabled);
+            var enabled = new ToggleSwitch { Header = title, IsOn = J.B(provider, "enabled") }; runEditableControls.Add(enabled);
             enabled.Toggled += async (_, _) => { if (!refreshing) await Call("toggleProvider", key, enabled.IsOn); };
             var health = Text(J.S(backend.State["serviceHealth"], key), 12, true);
             health.Name = key + "Health";
             refreshers.Add(() => { var row = J.A(backend.State["providers"]).FirstOrDefault(n => J.S(n, "key") == key); enabled.IsOn = J.B(row, "enabled"); health.Text = J.S(backend.State["serviceHealth"], key); });
-            var up = Button("上移", async () => await Call("moveProvider", J.A(backend.State["providers"]).Select(n => J.S(n, "key")).ToList().IndexOf(key), -1), true);
-            var down = Button("下移", async () => await Call("moveProvider", J.A(backend.State["providers"]).Select(n => J.S(n, "key")).ToList().IndexOf(key), 1), true);
+            var up = Button("上移", async () => await Call("moveProvider", J.A(backend.State["providers"]).Select(n => J.S(n, "key")).ToList().IndexOf(key), -1));
+            var down = Button("下移", async () => await Call("moveProvider", J.A(backend.State["providers"]).Select(n => J.S(n, "key")).ToList().IndexOf(key), 1));
+            runEditableControls.Add(up);
+            runEditableControls.Add(down);
             AutomationProperties.SetName(up, $"上移{title}");
             AutomationProperties.SetName(down, $"下移{title}");
             var content = Column(BoundPassword("服务凭据", "question_bank", secret), BuildGroups(bankMap[key], showHeading: false),
@@ -405,7 +434,7 @@ public sealed partial class MainWindow
         var profileButton = Button("管理 AI 档案…", () => { EnqueueDialog(ShowProfiles); return Task.CompletedTask; }, true);
         var aiFooter = Column(Button("测试 AI 连接…", async () => { if (await Confirm("主动测试 AI 服务", "将向当前配置的 AI 服务发送“回复 OK”，可能消耗额度。", "发送测试请求")) await Call("checkAi"); }, true, "#7C3AED"), aiHealth);
         var ai = BuildGroups("ai", profileButton, aiFooter);
-        var serviceGrid = new Grid { Name = "ServiceColumns", ColumnSpacing = 16, RowSpacing = 20, ChildrenTransitions = LayoutTransitions() };
+        var serviceGrid = new Grid { Name = "ServiceColumns", ColumnSpacing = 16, RowSpacing = 20 };
         serviceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); serviceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         serviceGrid.RowDefinitions.Add(new RowDefinition());
         serviceGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });

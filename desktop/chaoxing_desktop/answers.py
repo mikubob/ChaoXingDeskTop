@@ -499,9 +499,13 @@ class AIClient:
 
 
 class AnswerRouter:
-    def __init__(self, config, channel, banks=(), ai=None):
+    def __init__(self, config, channel, banks=(), ai=None, *, managed_ai=False):
         self.config, self.channel = config, channel
         self.banks, self.ai = list(banks), ai
+        self._managed_ai = managed_ai or isinstance(ai, AIClient)
+        self._cached_ai = ai if isinstance(ai, AIClient) else None
+        self._ai_identity = _ai_connection_identity(config.get("ai", {})) if isinstance(ai, AIClient) else None
+        self._banks_signature = _banks_config_signature(config)
         self.RANDOM_FALLBACK = config["desktop"].get("random_fallback", "false") == "true"
         self.DISABLE = not (self.banks or ai or config["desktop"]["manual_fallback"] == "true" or self.RANDOM_FALLBACK)
         self.SUBMIT = config["tiku"]["submit"] == "true"
@@ -509,6 +513,7 @@ class AnswerRouter:
         self.true_list = [x.strip() for x in config["tiku"]["true_list"].split(",") if x.strip()]
         self.false_list = [x.strip() for x in config["tiku"]["false_list"].split(",") if x.strip()]
         self.lock = threading.RLock()
+        self.work_lock = None
         self.checked_ai = False
         self.ai_unavailable = ''
         self.matching = config.get('matching', {})
@@ -528,6 +533,55 @@ class AnswerRouter:
                 for _, bank in self.banks:
                     if hasattr(bank, '_image_encoder') and bank._image_encoder is None:
                         bank._image_encoder = self.ai.image_encoder
+
+    def apply_effective_config(self, config):
+        """在持锁边界内按最新生效配置更新策略、题库链与 AI 客户端。"""
+        with self.lock:
+            self.config = config
+            banks_sig = _banks_config_signature(config)
+            if banks_sig != self._banks_signature:
+                self.banks = _build_banks(config, self.channel)
+                self._banks_signature = banks_sig
+                self.unavailable.clear()
+            if self._managed_ai:
+                ai_cfg = config.get("ai", {})
+                if ai_cfg.get("enabled") != "true":
+                    self.ai = None
+                else:
+                    identity = _ai_connection_identity(ai_cfg)
+                    if self._cached_ai is not None and self._ai_identity == identity:
+                        self._cached_ai.config = dict(ai_cfg)
+                        if hasattr(self._cached_ai.image_encoder, 'timeout'):
+                            self._cached_ai.image_encoder.timeout = int(ai_cfg.get('timeout', 30))
+                        self._cached_ai.usage.update_limits(ai_cfg.get('request_limit', '0'),
+                                                            ai_cfg.get('token_warning', '0'))
+                        self.ai = self._cached_ai
+                    else:
+                        new_ai = AIClient(ai_cfg)
+                        new_ai.control = self.control
+                        new_ai.attach_channel(self.channel)
+                        new_ai.usage.update_limits(ai_cfg.get('request_limit', '0'),
+                                                   ai_cfg.get('token_warning', '0'))
+                        new_ai.warning = lambda msg: self.channel.send('log', message=msg, level='WARNING')
+                        self._cached_ai = new_ai
+                        self._ai_identity = identity
+                        self.ai = new_ai
+                        self.checked_ai = False
+                        self.ai_unavailable = ''
+                    for _, bank in self.banks:
+                        if hasattr(bank, '_image_encoder') and bank._image_encoder is None:
+                            bank._image_encoder = self.ai.image_encoder
+            desktop = config.get("desktop", self.config.get("desktop", {}))
+            tiku = config.get("tiku", self.config.get("tiku", {}))
+            self.RANDOM_FALLBACK = desktop.get("random_fallback", "false") == "true"
+            self.SUBMIT = tiku.get("submit", "false") == "true"
+            self.COVER_RATE = float(tiku.get("cover_rate", self.COVER_RATE))
+            if "true_list" in tiku:
+                self.true_list = [x.strip() for x in tiku["true_list"].split(",") if x.strip()]
+            if "false_list" in tiku:
+                self.false_list = [x.strip() for x in tiku["false_list"].split(",") if x.strip()]
+            self.matching = config.get('matching', self.matching)
+            self.DISABLE = not (self.banks or self.ai or desktop.get("manual_fallback", "false") == "true" or self.RANDOM_FALLBACK)
 
     def get_submit_params(self):
         return "" if self.SUBMIT else "1"
@@ -1258,11 +1312,24 @@ class AnswerRouter:
             self.ai.feedback = feedback
 
 
-def build_answers(config, channel):
-    from api.answer import Tiku
+def _ai_connection_identity(ai_cfg):
+    return tuple(str(ai_cfg.get(k, '')) for k in ('provider', 'endpoint', 'key', 'model', 'http_proxy'))
+
+
+def _banks_config_signature(config):
+    qb = config.get('question_bank', {})
+    tiku = config.get('tiku', {})
+    return (tuple(sorted((k, str(v)) for k, v in qb.items())), str(tiku.get('delay', '')))
+
+
+def _build_banks(config, channel):
     banks = []
     conf = config["question_bank"]
-    for name in filter(None, conf["providers"].split(",")):
+    providers = [name for name in conf["providers"].split(",") if name]
+    if not providers:
+        return banks
+    from api.answer import Tiku
+    for name in providers:
         prefix = PROVIDER_SPECS[name].prefix
         bank_config = dict(config["tiku"], **conf)
         bank_config.update(provider=name, tokens=conf["like_tokens"] if name == "TikuLike" else conf["yanxi_tokens"], url=conf["adapter_url"])
@@ -1282,5 +1349,10 @@ def build_answers(config, channel):
             banks.append((name, bank))
         except Exception as exc:
             channel.send("log", message=f"{name} 初始化失败（{type(exc).__name__}）：{exc}，将使用后续服务补全。", level="WARNING")
+    return banks
+
+
+def build_answers(config, channel):
+    banks = _build_banks(config, channel)
     ai = AIClient(config["ai"]) if config["ai"]["enabled"] == "true" else None
-    return AnswerRouter(config, channel, banks, ai)
+    return AnswerRouter(config, channel, banks, ai, managed_ai=True)

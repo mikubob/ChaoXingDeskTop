@@ -27,6 +27,7 @@ previewDiscussion previewActivity reply verifyPending
 listAiProfiles aiProfileAction loadRunHistory prepareRecovery listDraftCopies
 openDraftCopy openSavedDraft setDraftContent setDraftAnswer saveDraftCopy
 exportDraftCopy deleteSavedDraft draftAnswer clearUiFeedback releaseAction
+getCourseOverride setCourseOverride clearCourseOverride
 """.split())
 MAX_COMMAND_BYTES = 1024 * 1024
 CLOSE_COMMANDS = frozenset(('close', 'saveAndClose', 'discardAndClose', 'cancelClose'))
@@ -52,6 +53,7 @@ class Bridge:
         for group, signal in groups.items():
             signal.connect(lambda g=group: self.mark(g))
         b.busyChanged.connect(lambda: self.mark("summary"))
+        b.courseOverridesChanged.connect(lambda: self.mark("tasks"))
         for name in ("tasks", "questions", "discussions", "activities", "attention", "logs"):
             model = self.model(name)
             for signal in (model.modelReset, model.rowsInserted, model.rowsRemoved, model.dataChanged):
@@ -78,7 +80,7 @@ class Bridge:
                 model = self.model(name)
                 state[name] = [model.data(model.index(i, 0), 257) for i in range(model.rowCount())]
                 if name == 'tasks':
-                    state['taskCourses'] = model.course_rows()
+                    state['taskCourses'] = b.taskCourseRows()
             elif name == "summary":
                 # The native page reads the diagnostics from the summary map, so mirror the
                 # warning and the AI usage counters there as well as keeping the flat keys.
@@ -108,7 +110,9 @@ class Bridge:
             return False
         clear_stale_image_cache(data_dir())
         self.send(dict(type="ready", data=dict(version=self.backend.version,
-                  schema=self.backend.schema, releaseInfo=self.backend.releaseInfo,
+                  schema=self.backend.schema, hotEditableFields=self.backend.hotEditableFields,
+                  courseOverrideSchema=self.backend.courseOverrideSchema,
+                  releaseInfo=self.backend.releaseInfo,
                   dataExplanation=self.backend.dataExplanation)))
         self.dirty.update(("summary", "values", "courses", "providers", "input", "draft",
                            "tasks", "questions", "discussions", "activities", "attention", "logs"))

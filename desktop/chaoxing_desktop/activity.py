@@ -1,4 +1,5 @@
 """Question-aware generation, validation and durable one-write coordination."""
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -84,7 +85,7 @@ class ActivityGenerator:
     def __init__(self, router):
         self.router, self.control = router, control_of(router)
 
-    def generate(self, context, cfg):
+    def generate(self, context, cfg, *, router_config=None):
         if not 0 < len(context.questions) <= 100:
             raise ValueError('活动题目数量为空或超过 100 题上限。')
         if cfg.get('choice_strategy') not in ('ai', 'random', 'ai_then_random'):
@@ -134,7 +135,7 @@ class ActivityGenerator:
                 batches.append(batch)
             for batch in batches:
                 try:
-                    generated = self._batch(context, batch, cfg['reply_level'], consume)
+                    generated = self._batch(context, batch, cfg['reply_level'], consume, router_config=router_config)
                     for q in batch:
                         raw = generated.get(q['id'])
                         if raw is not None:
@@ -157,9 +158,15 @@ class ActivityGenerator:
                                 result['reason'] = str(error)
         return [results[q['id']] for q in context.questions]
 
-    def _batch(self, context, questions, level, consume):
+    def _batch(self, context, questions, level, consume, *, router_config=None):
         router = self.router
-        with router.lock:
+        # 严格保持 work_lock -> router.lock 加锁顺序，避免跨课测验与活动并发改写共享路由。
+        work_lock = getattr(router, 'work_lock', None) or nullcontext()
+        with work_lock, router.lock:
+            if router_config is not None and hasattr(router, 'apply_effective_config'):
+                cfg_obj = router_config() if callable(router_config) else router_config
+                if cfg_obj is not None:
+                    router.apply_effective_config(cfg_obj)
             checkpoint(self)
             if not router.ai:
                 raise ValueError('请启用并配置 AI 服务，或选择随机选择与固定好。')
@@ -248,14 +255,21 @@ class ActivityOutcome:
 
 
 class ActivityRunner:
-    def __init__(self, config, channel, router, adapter, root):
+    def __init__(self, config, channel, router, adapter, root, *, runtime_config=None):
         self.config, self.channel, self.adapter = config, channel, adapter
+        self.runtime_config = runtime_config
         self.control = control_of(channel)
         self.generator, self.store = ActivityGenerator(router), ActivityStore(root)
 
+    def _effective(self, course):
+        if self.runtime_config is not None and 'courseId' in course and 'clazzId' in course:
+            return self.runtime_config.effective_for((str(course['courseId']), str(course['clazzId'])))
+        return self.config
+
     def process(self, course, job, info, task_id='', chapter=''):
         started = time.monotonic()
-        cfg = self.config.get('activity', {})
+        effective = self._effective(course)
+        cfg = effective.get('activity', {})
         strategy = json.dumps({k: cfg.get(k, v) for k, v in
                                dict(choice_strategy='ai', text_strategy='ai', reply_level='medium').items()}, sort_keys=True)
         event_id = hashlib.sha256(json.dumps([task_id, course.get('courseId'), course.get('clazzId'),
@@ -332,7 +346,8 @@ class ActivityRunner:
                     answers = [saved_by_id[q['id']] for q in context.questions]
                 else:
                     emit('generating', '按题型与所选策略生成答案。')
-                    answers = self.generator.generate(context, cfg)
+                    answers = self.generator.generate(context, cfg,
+                                                      router_config=(lambda: self._effective(course)) if self.runtime_config is not None else None)
                 record['answers'] = answers
                 mapped = {a['question_id']: a for a in answers}
                 solved = True
@@ -349,7 +364,8 @@ class ActivityRunner:
                 if not solved:
                     return emit('pending', '已保存逐题草稿；存在未解决、约束不符或未适配题目，整卷不提交。', submit_status='draft')
                 emit('draft', '本地草稿已保存并通过整卷校验。', submit_status='draft')
-                if cfg.get('auto_submit', 'false') != 'true':
+                latest_cfg = self._effective(course).get('activity', {})
+                if latest_cfg.get('enabled', 'false') != 'true' or latest_cfg.get('auto_submit', 'false') != 'true':
                     return ActivityOutcome('draft')
                 checkpoint(self)
                 refreshed = self.adapter.resolve(course, job, info)

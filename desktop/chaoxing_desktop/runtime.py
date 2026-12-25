@@ -9,7 +9,7 @@ from .answers import build_answers
 from .control import ChapterResult, checkpoint, control_of
 
 
-def create_client(config, channel, courses_only=False):
+def create_client(config, channel, courses_only=False, runtime_config=None):
     from api.answer import DummyTiku
     common = config["common"]
     answers = DummyTiku() if courses_only else build_answers(config, channel)
@@ -17,18 +17,23 @@ def create_client(config, channel, courses_only=False):
                       query_delay=config["tiku"]["delay"], work_max_retries=common["work_max_retries"],
                       work_redo_enabled=common["work_redo_enabled"])
     client.control = control_of(channel)
+    client.runtime_config = runtime_config
     from api.base import SessionManager
     SessionManager.get_session().control = client.control
     client.desktop_work_lock = threading.Lock()
+    if hasattr(answers, 'work_lock'):
+        answers.work_lock = client.desktop_work_lock
     client.desktop_media_context = threading.local()
     if not courses_only:
         from api.discussion import DiscussionAdapter
         from .discussion import DiscussionRunner
         from .config import data_dir
-        client.desktop_discussion = DiscussionRunner(config, channel, answers, DiscussionAdapter(client), data_dir())
+        client.desktop_discussion = DiscussionRunner(config, channel, answers, DiscussionAdapter(client), data_dir(),
+                                                     runtime_config=runtime_config)
         from api.activity import ActivityAdapter
         from .activity import ActivityRunner
-        client.desktop_activity = ActivityRunner(config, channel, answers, ActivityAdapter(client), data_dir())
+        client.desktop_activity = ActivityRunner(config, channel, answers, ActivityAdapter(client), data_dir(),
+                                                 runtime_config=runtime_config)
     def media_progress(**values):
         task_id = getattr(client.desktop_media_context, 'task_id', None)
         if task_id:
@@ -44,6 +49,10 @@ def process_job(client, course, job, info, speed):
     checkpoint(client)
     info = job.get('_job_info', info)
     kind = job["type"]
+    rt = getattr(client, 'runtime_config', None)
+    ck = (str(course['courseId']), str(course['clazzId'])) if isinstance(course, dict) and 'courseId' in course and 'clazzId' in course else None
+    speed_getter = (lambda: rt.speed_for(ck)) if rt is not None else None
+    effective_speed = speed_getter() if speed_getter is not None else speed
     if kind == 'activity':
         context = client.desktop_media_context
         return client.desktop_activity.process(course, job, info, getattr(context, 'task_id', '') or '',
@@ -55,9 +64,9 @@ def process_job(client, course, job, info, speed):
     if kind == 'video' and attachment_kind(job) == 'audio':
         kind = 'audio'
     if kind == 'audio':
-        return client.study_video(course, job, info, _speed=speed, _type='Audio')
+        return client.study_video(course, job, info, _speed=effective_speed, _type='Audio', speed_getter=speed_getter)
     if kind == "video":
-        return client.study_video(course, job, info, _speed=speed, _type="Video")
+        return client.study_video(course, job, info, _speed=effective_speed, _type="Video", speed_getter=speed_getter)
     if kind == "document":
         return client.study_document(course, job, info)
     if kind == "read":
@@ -65,18 +74,33 @@ def process_job(client, course, job, info, speed):
     if kind == "workid":
         # Feedback and manual dialogs belong to one exercise at a time.
         with client.desktop_work_lock:
-            if hasattr(client.tiku, 'set_context'):
-                client.tiku.set_context(task_id=getattr(client.desktop_media_context, 'task_id', '') or '',
-                                        work_id=str(job.get('jobid', '')))
-            client.tiku.set_work_feedback(None)
-            return client.study_work(course, job, info)
+            def refresh_work_config():
+                if rt is None:
+                    return
+                effective = rt.effective_for(ck)
+                if hasattr(client.tiku, 'apply_effective_config'):
+                    client.tiku.apply_effective_config(effective)
+                client.kwargs['work_redo_enabled'] = effective['common']['work_redo_enabled']
+                client.kwargs['work_max_retries'] = effective['common']['work_max_retries']
+                client.kwargs['query_delay'] = effective['tiku']['delay']
+
+            refresh_work_config()
+            client.desktop_refresh_work_config = refresh_work_config
+            try:
+                if hasattr(client.tiku, 'set_context'):
+                    client.tiku.set_context(task_id=getattr(client.desktop_media_context, 'task_id', '') or '',
+                                            work_id=str(job.get('jobid', '')))
+                client.tiku.set_work_feedback(None)
+                return client.study_work(course, job, info)
+            finally:
+                client.desktop_refresh_work_config = None
     if kind == "live":
         from api.live import Live
         from api.live_process import LiveProcessor
         live = Live(attachment=job, defaults={"userid": client.get_uid(), "clazzId": course["clazzId"],
                                              "knowledgeid": info.get("knowledgeid")}, course_id=course["courseId"])
         live.control = control_of(client)
-        return StudyResult.SUCCESS if LiveProcessor.run_live(live, speed) else StudyResult.ERROR
+        return StudyResult.SUCCESS if LiveProcessor.run_live(live, effective_speed) else StudyResult.ERROR
     return StudyResult.ERROR
 
 

@@ -11,6 +11,15 @@ from . import __version__
 from .answers import option_pairs, plain_text, question_images
 from .config import BANKS, Redactor, course_key, data_dir, defaults, is_secret, parse_text, serialize, to_payload, validate
 from .controller import Controller
+from .runtime_config import (
+    COURSE_OVERRIDE_FIELDS,
+    COURSE_OVERRIDE_SCHEMA,
+    count_overrides,
+    format_override_summary,
+    hot_editable_field_ids,
+    is_hot_editable,
+    normalize_course_overrides,
+)
 from .settings_schema import SCHEMA
 from .settings import restore_credentials, serialize_settings, settings_snapshot
 from .models import LogModel, LogFilter, TaskModel, PROCESSED, TERMINAL
@@ -47,6 +56,7 @@ class WorkbenchBackend(QObject):
     definitionPreviewRequested = Signal(str, bool)
     draftOpened = Signal('QVariantMap')
     draftChanged = Signal()
+    courseOverridesChanged = Signal()
 
     def __init__(self, send):
         super().__init__()
@@ -192,6 +202,7 @@ class WorkbenchBackend(QObject):
         self._course_progress = {}
         self._course_progress_identity = None
         self._course_refresh_pending = False
+        self._course_overrides = {}
         self._course_controller = Controller(self)
         self._course_controller.event.connect(self.on_course_progress_event)
         self._course_controller.finished.connect(self.on_course_progress_finished)
@@ -204,7 +215,9 @@ class WorkbenchBackend(QObject):
         self.refresh_redactor()
 
     def refresh_redactor(self):
-        self._redactor = Redactor({s: dict(self.config[s]) for s in self.config.sections()})
+        current = {s: dict(self.config[s]) for s in self.config.sections()}
+        previous = getattr(self, '_redactor', None)
+        self._redactor = previous.merged(current) if previous is not None else Redactor(current)
         self._redactor_signature = self.secret_signature()
 
     def secret_signature(self):
@@ -236,6 +249,27 @@ class WorkbenchBackend(QObject):
     @property
     def schema(self):
         return SCHEMA
+
+    @property
+    def hotEditableFields(self):
+        return hot_editable_field_ids()
+
+    @property
+    def courseOverrideSchema(self):
+        return COURSE_OVERRIDE_SCHEMA
+
+    @property
+    def run_active(self):
+        return self.controller.active and not self.controller.stopping and self.operation == 'run'
+
+    def taskCourseRows(self):
+        rows = self._task_model.course_rows()
+        for row in rows:
+            key = (str(row.get('courseId', '')), str(row.get('clazzId', '')))
+            overrides = self._course_overrides.get(key)
+            row['overrideCount'] = count_overrides(overrides)
+            row['overrideSummary'] = format_override_summary(overrides)
+        return rows
 
     @property
     def values(self):
@@ -386,7 +420,18 @@ class WorkbenchBackend(QObject):
         hidden = sum(course_key(c) in self.selected and not self.course_visible(c) for c in self.courses) if self.search else 0
         counts = self._task_model.counts
         total = len(self.tasks)
+        course_discussion_auto_submit = any(
+            items.get('discussion', {}).get('auto_submit', '').lower() == 'true'
+            for items in self._course_overrides.values()
+        )
+        course_activity_auto_submit = any(
+            items.get('activity', {}).get('auto_submit', '').lower() == 'true'
+            for items in self._course_overrides.values()
+        )
         return dict(message=self.message, tone=self.tone, busy=self.busy,
+                    runActive=self.run_active,
+                    courseDiscussionAutoSubmit=course_discussion_auto_submit,
+                    courseActivityAutoSubmit=course_activity_auto_submit,
                     browserLogin=self._browser_login is not None,
                     stopping=self.controller.stopping and self.controller.active,
                     paused=self.controller.paused, bankStatus=self.bank_status,
@@ -756,9 +801,9 @@ class WorkbenchBackend(QObject):
         self.providersChanged.emit()
 
     def demo_config(self):
-        """演示仅沿用调度和人工补全选项，不携带账号及服务配置。"""
+        """演示仅沿用调度、倍速和人工补全选项，不携带账号及服务配置。"""
         config = defaults()
-        for key in ('course_jobs', 'jobs'):
+        for key in ('course_jobs', 'jobs', 'speed', 'notopen_action', 'retry_interval'):
             config['common'][key] = self.config['common'][key]
         config['desktop']['manual_fallback'] = self.config['desktop']['manual_fallback']
         return config
@@ -869,6 +914,8 @@ class WorkbenchBackend(QObject):
         self.search, self.demo_mode = '', False
         self.operation_account = ''
         self._task_model.reset([])
+        self._course_overrides.clear()
+        self.courseOverridesChanged.emit()
         self._question_model.clear()
         self.reset_question_filters()
         self.clear_input()
@@ -1010,7 +1057,9 @@ class WorkbenchBackend(QObject):
         self.execute(run)
 
     def setValue(self, section, key, value):
-        if self.busy or not self.config.has_option(section, key):
+        if not self.config.has_option(section, key):
+            return
+        if self.busy and not (self.run_active and is_hot_editable(section, key)):
             return
         if self.config[section][key] == value:
             return
@@ -1025,9 +1074,83 @@ class WorkbenchBackend(QObject):
                 self.config["ai"]["endpoint"] = "https://api.siliconflow.cn/v1"
                 self.config["ai"]["model"] = "deepseek-ai/DeepSeek-R1"
         self.settings_edited()
+        if self.run_active:
+            self._sync_live_config()
+
+    def _sync_live_config(self):
+        if not self.run_active:
+            return False
+        config = self.demo_config() if self.demo_mode else self.config
+        try:
+            validate(config, services=not self.demo_mode)
+        except ValueError:
+            self.save_state = "有修改 · 参数校验通过后同步到当前任务"
+            self.changed.emit()
+            return False
+        payload = to_payload(config)
+        self.log_redactor = self.log_redactor.merged(payload)
+        self.ai_usage['limit'] = int(config['ai']['request_limit'])
+        self._ai_token_warning = int(config['ai']['token_warning'])
+        self.controller.update_config(payload)
+        self.changed.emit()
+        return True
+
+    def _find_run_course(self, course_id, clazz_id):
+        cid, clz = str(course_id or '').strip(), str(clazz_id or '').strip()
+        if not (cid and clz):
+            raise ValueError('课程标识无效。')
+        for row in self._task_model.course_rows():
+            if str(row.get('courseId', '')) == cid and str(row.get('clazzId', '')) == clz:
+                return cid, clz, str(row.get('title') or cid)
+        for row in (self._run_launch or {}).get('courses', []):
+            if str(row.get('courseId', '')) == cid and str(row.get('clazzId', '')) == clz:
+                return cid, clz, str(row.get('title') or cid)
+        raise ValueError('该课程不在当前任务范围内。')
+
+    def getCourseOverride(self, course_id, clazz_id):
+        cid, clz, title = self._find_run_course(course_id, clazz_id)
+        base = self.demo_config() if self.demo_mode else self.config
+        global_values = {}
+        for section, key in COURSE_OVERRIDE_FIELDS:
+            global_values.setdefault(section, {})[key] = base[section][key]
+        row = self.account_store.get(self.account_store.active) if self.account_store and self.account_store.active else None
+        overrides = {section: dict(items) for section, items in self._course_overrides.get((cid, clz), {}).items()}
+        return dict(
+            courseId=cid,
+            clazzId=clz,
+            title=title,
+            active=self.run_active,
+            demo=self.demo_mode,
+            accountLabel='离线演示' if self.demo_mode else (row['label'] if row else ''),
+            overrides=overrides,
+            globalValues=global_values,
+        )
+
+    def setCourseOverride(self, course_id, clazz_id, overrides):
+        if not self.run_active:
+            raise ValueError('仅在任务运行中可临时修改单课运行配置。')
+        cid, clz, title = self._find_run_course(course_id, clazz_id)
+        base = self.demo_config() if self.demo_mode else self.config
+        cleaned, typed = normalize_course_overrides(base, overrides, check_services=not self.demo_mode)
+        key = (cid, clz)
+        if cleaned:
+            self._course_overrides[key] = cleaned
+        else:
+            self._course_overrides.pop(key, None)
+        self.controller.set_course_override(cid, clz, typed)
+        count = count_overrides(cleaned)
+        self.courseOverridesChanged.emit()
+        if count:
+            self.notify(f'已临时修改「{title}」本次运行配置（{count} 项），不修改全局设置。', 'success')
+        else:
+            self.notify(f'「{title}」本次运行配置已恢复跟随全局。', 'info')
+        return dict(ok=True, count=count)
+
+    def clearCourseOverride(self, course_id, clazz_id):
+        return self.setCourseOverride(course_id, clazz_id, {})
 
     def toggleProvider(self, key, checked):
-        if self.busy or key not in self.provider_order:
+        if (self.busy and not self.run_active) or key not in self.provider_order:
             return
         enabled = set(self.enabled_providers())
         enabled.add(key) if checked else enabled.discard(key)
@@ -1036,7 +1159,7 @@ class WorkbenchBackend(QObject):
 
     def moveProvider(self, index, delta):
         target = index + delta
-        if self.busy or not (0 <= index < len(self.provider_order) and 0 <= target < len(self.provider_order)):
+        if (self.busy and not self.run_active) or not (0 <= index < len(self.provider_order) and 0 <= target < len(self.provider_order)):
             return
         self.provider_order[index], self.provider_order[target] = self.provider_order[target], self.provider_order[index]
         enabled = self.enabled_providers()
@@ -1152,6 +1275,8 @@ class WorkbenchBackend(QObject):
             if not in_place_retry:
                 self._attention_model.clear()
                 self._task_model.reset([])
+                self._course_overrides.clear()
+                self.courseOverridesChanged.emit()
                 self._job_scope.clear()
                 self._question_model.clear()
                 self._discussion_model.clear()
@@ -2110,6 +2235,9 @@ class WorkbenchBackend(QObject):
             self.message = f'启动时登录失败。请在账号页重新登录。{self.message}'
         self._restoring_session = False
         if self.operation == 'run':
+            if self._course_overrides:
+                self._course_overrides.clear()
+                self.courseOverridesChanged.emit()
             saved = self.save_run_summary(self.mode)
             error = self.history_error
             self.loadRunHistory()
@@ -2121,9 +2249,12 @@ class WorkbenchBackend(QObject):
         self.changed.emit()
 
     def save(self):
-        if self.busy:
+        if self.busy and not self.run_active:
             return False
-        return self._save_settings()
+        saved = self._save_settings()
+        if saved and self.run_active:
+            self._sync_live_config()
+        return saved
 
     def schedule_settings_save(self):
         self._settings_timer.stop()

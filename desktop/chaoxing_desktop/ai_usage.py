@@ -20,6 +20,15 @@ class AIUsage:
             return dict(requests=self.requests, limit=self.limit, known=self.known,
                         unknown=self.requests - self.known, tokens=self.tokens)
 
+    def update_limits(self, limit=0, token_warning=0):
+        with self.lock:
+            self.limit = int(limit)
+            new_warning = int(token_warning)
+            if new_warning != self.token_warning:
+                self.token_warning = new_warning
+                self.warned = False
+            self.publish()
+
     def publish(self):
         if self.emit:
             try:

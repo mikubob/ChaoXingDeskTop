@@ -32,7 +32,7 @@ SCHEMA = {
               hint="关闭时仅保存本地草稿。与测验自动提交分别控制；发布未知时不重复提交。"),
     ])],
     "learning": [
-        group("学习与任务调度", f"下次开始任务时生效。多门课程合计最多同时处理 {MAX_CHAPTERS} 章，需逐章解锁的课程按顺序处理。", [
+        group("学习与任务调度", f"任务运行中修改可实时生效。多门课程合计最多同时处理 {MAX_CHAPTERS} 章，需逐章解锁的课程按顺序处理。", [
             field("同时处理的课程门数", "common", "course_jobs", "integer", 1, MAX_COURSES),
             field("每门课同时处理的章节数", "common", "jobs", "integer", 1, MAX_CHAPTERS),
             field("未开放章节", "common", "notopen_action", "choice", choices=[("重试（最多 5 轮）", "retry"), ("询问后跳过或停止", "ask"), ("直接跳过", "continue")]),

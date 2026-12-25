@@ -62,8 +62,8 @@
     </Grid>
    </DataTemplate>
    <DataTemplate x:Key="TaskCourseTemplate" x:DataType="local:RecordRow">
-    <StackPanel Padding="12,10" Spacing="5" HorizontalAlignment="Stretch">
-     <TextBlock Text="{x:Bind Title, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind Title, Mode=OneWay}" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
+    <StackPanel Padding="12,10" Spacing="5" HorizontalAlignment="Stretch" Background="Transparent" Tag="{x:Bind}" ToolTipService.ToolTip="{x:Bind ToolTip, Mode=OneWay}">
+     <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis"/>
      <TextBlock Text="{x:Bind Status, Mode=OneWay}" Foreground="{x:Bind StatusForeground, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"/>
      <TextBlock Text="{x:Bind Subtitle, Mode=OneWay}" Foreground="{ThemeResource MutedBrush}" FontSize="12" TextWrapping="Wrap"/>
      <ProgressBar Value="{x:Bind Progress, Mode=OneWay}" Visibility="{x:Bind ProgressVisibility, Mode=OneWay}" Height="5"/>

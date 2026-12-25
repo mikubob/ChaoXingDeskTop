@@ -12,6 +12,7 @@ import uuid
 from .control import ChapterResult, RunControl, Cancelled, ResumeFailed, checkpoint, wait as controlled_wait
 from .image_cache import profile_image_cache, remove_image_cache
 from .query_result import safe_record
+from .runtime_config import RuntimeConfig
 
 from .config import MAX_CHAPTERS, MAX_COURSES, Redactor, course_key, resource_root, select_courses
 
@@ -27,29 +28,41 @@ class Channel:
         self.run_id = uuid.uuid4().hex
         self.control = None
         self.image_cache_dir = None
+        self.runtime_config = None
+        self._redactor_lock = threading.RLock()
+
+    def set_redactor(self, redactor):
+        with self._redactor_lock:
+            self.redactor = redactor
+
+    def redact(self, text):
+        with self._redactor_lock:
+            redactor = self.redactor
+        return redactor(text)
 
     def send(self, event_type: str, **values):
         if "message" in values:
             if event_type == 'log' and getattr(_log_context, 'course', ''):
                 values['message'] = f"【{_log_context.course}】{values['message']}"
-            values["message"] = self.redactor(str(values["message"]))
+            values["message"] = self.redact(str(values["message"]))
             if event_type == "log" and len(values["message"]) > 4096:
                 values["message"] = values["message"][:4075] + " …[日志过长，已截断]"
         if event_type == 'question_result':
-            values = safe_record(values, self.redactor)
+            values = safe_record(values, self.redact)
         if event_type == 'discussion_result':
             from .discussion_model import safe_record as safe_discussion
-            values = dict(record=safe_discussion(values['record'], self.redactor))
+            values = dict(record=safe_discussion(values['record'], self.redact))
         if event_type in ('activity_result', 'activity_preview'):
             from .activity_model import safe_record as safe_activity
-            values = dict(record=safe_activity(values['record'], self.redactor))
+            values = dict(record=safe_activity(values['record'], self.redact))
         values.setdefault('run_id', self.run_id)
         with self.lock:
             self.output.write(json.dumps({"type": event_type, **values}, ensure_ascii=False) + "\n")
             self.output.flush()
 
-    def enable_control(self):
-        self.control = RunControl(self.send)
+    def enable_control(self, *, on_config_update=None, on_course_override=None):
+        self.control = RunControl(self.send, on_config_update=on_config_update,
+                                  on_course_override=on_course_override)
         threading.Thread(target=self.control.read, args=(self.input_stream,), daemon=True).start()
 
     def ask(self, prompt="", **context):
@@ -149,7 +162,10 @@ def demo(channel, command):
         if task['id'] in completed:
             channel.send("task", id=task["id"], status="success")
 
+    runtime_config = getattr(channel, 'runtime_config', None) or RuntimeConfig(command['config'])
+
     def process(task):
+        ck = (str(task['courseId']), str(task['clazzId']))
         channel.send("log", message=f"正在处理 {task['title']}", level="INFO")
         if task['pointId'] == '0':
             audio = task['courseId'] == 'demo-102'
@@ -158,13 +174,13 @@ def demo(channel, command):
                 channel.send('media', id=task['id'], name='离线演示音频' if audio else '离线演示视频',
                              kind='Audio' if audio else 'Video', duration=duration, position=position,
                              verified=position == duration)
-                controlled_wait(channel, .6)
+                controlled_wait(channel, .6 / runtime_config.speed_for(ck))
         else:
-            controlled_wait(channel, .6)
+            controlled_wait(channel, .6 / runtime_config.speed_for(ck))
         if '练习' in task['title']:
             from types import SimpleNamespace
             from .answers import AIError, AnswerRouter, ChoiceMatch, option_pairs
-            config = command['config']
+            config = runtime_config.effective_for(ck)
             demo_bank = [('演示题库', SimpleNamespace(_query=lambda q: '第二项'))]
             question = dict(id='demo-question', title='以下哪项是演示答案？', type='single', options='A.第一项\nB.第二项')
             ai = None
@@ -200,7 +216,7 @@ def demo(channel, command):
             from .activity import ActivityGenerator, preview_context
             context = preview_context('你对本课程有什么建议？')
             local_cfg = dict(choice_strategy='random', text_strategy='fixed_good', reply_level='medium')
-            answers = ActivityGenerator(AnswerRouter(command['config'], channel)).generate(context, local_cfg)
+            answers = ActivityGenerator(AnswerRouter(runtime_config.effective_for(ck), channel)).generate(context, local_cfg)
             channel.send('activity_result', record=dict(
                 id=task['id']+':activity', run_id=channel.run_id, task_id=task['id'], course=task['course'],
                 chapter='混合问卷 · 离线演示', title=context.title, kind='survey', stage='draft',
@@ -210,17 +226,26 @@ def demo(channel, command):
         return ChapterResult.SUCCESS
 
     pending = [task for task in tasks if task['id'] not in completed]
-    statuses = run_tasks(channel, pending, process, command['config']['common'], ChapterResult,
+    statuses = run_tasks(channel, pending, process, runtime_config, ChapterResult,
                          verify=lambda _: 'success')
     failed = sum(status == 'failed' for status in statuses.values())
     channel.send("done", success=len(tasks) - failed, failed=failed, skipped=0, pending=0, demo=True)
 
 
 def run_tasks(channel, tasks, process, config, result_enum, verify=None):
-    """课程按目录顺序补位，课程内的重试与核验不等待其他课程。"""
-    limit = config.get('course_jobs', 1)
-    if type(limit) is not int or not 1 <= limit <= MAX_COURSES:
-        raise ValueError(f'同时处理的课程门数必须是 1–{MAX_COURSES} 的整数。')
+    """课程按目录顺序补位，运行中支持动态调整并发上限，课程内重试与核验互不阻塞。"""
+    if isinstance(config, RuntimeConfig):
+        get_course_jobs = config.course_jobs
+        get_jobs = config.jobs_for
+        get_common = config.common_for
+    else:
+        limit = config.get('course_jobs', 1)
+        if type(limit) is not int or not 1 <= limit <= MAX_COURSES:
+            raise ValueError(f'同时处理的课程门数必须是 1–{MAX_COURSES} 的整数。')
+        get_course_jobs = lambda: config.get('course_jobs', 1)
+        get_jobs = lambda _key: config['jobs']
+        get_common = lambda _key: config
+
     courses = {}
     for task in tasks:
         course = task.get('course_data', task)
@@ -228,30 +253,79 @@ def run_tasks(channel, tasks, process, config, result_enum, verify=None):
         courses.setdefault(key, []).append(task)
     if not courses:
         return {}
-    count = min(limit, len(courses))
-    # 多课共享原有的章节并发上限，每门都有可用名额。
-    jobs = min(config['jobs'], MAX_CHAPTERS // count)
 
-    def run_course(chapters):
-        checkpoint(channel)
-        _log_context.course = chapters[0].get('course', '')
-        return _run_chapters(channel, chapters, process, dict(config, jobs=jobs), result_enum, verify)
+    course_items = list(courses.items())
+    slot_lock = threading.Lock()
+    active_courses = 0
+    unfinished_courses = len(course_items)
+    active_chapters = 0
+
+    def try_acquire_chapter(ck, course_active):
+        nonlocal active_chapters
+        with slot_lock:
+            course_limit = max(1, min(MAX_COURSES, int(get_course_jobs())))
+            share = max(1, max(active_courses, min(course_limit, unfinished_courses)))
+            desired = max(1, min(MAX_CHAPTERS, int(get_jobs(ck))))
+            cap = max(1, min(desired, MAX_CHAPTERS // share))
+            if course_active < cap and active_chapters < MAX_CHAPTERS:
+                active_chapters += 1
+                return True
+            return False
+
+    def release_chapter():
+        nonlocal active_chapters
+        with slot_lock:
+            active_chapters = max(0, active_chapters - 1)
+
+    def run_course(ck, chapters):
+        nonlocal active_courses, unfinished_courses
+        try:
+            checkpoint(channel)
+            _log_context.course = chapters[0].get('course', '')
+            return _run_chapters(channel, chapters, process, lambda: get_common(ck), result_enum, verify,
+                                 lambda course_active: try_acquire_chapter(ck, course_active), release_chapter)
+        finally:
+            with slot_lock:
+                active_courses = max(0, active_courses - 1)
+                unfinished_courses = max(0, unfinished_courses - 1)
 
     statuses = {}
-    with ThreadPoolExecutor(max_workers=count) as executor:
-        for results in executor.map(run_course, courses.values()):
-            statuses.update(results)
+    next_index = 0
+    with ThreadPoolExecutor(max_workers=MAX_COURSES) as executor:
+        futures = {}
+        while True:
+            checkpoint(channel)
+            limit = max(1, min(MAX_COURSES, int(get_course_jobs())))
+            while len(futures) < limit and next_index < len(course_items):
+                ck, chapters = course_items[next_index]
+                next_index += 1
+                with slot_lock:
+                    active_courses += 1
+                try:
+                    future = executor.submit(run_course, ck, chapters)
+                except Exception:
+                    with slot_lock:
+                        active_courses = max(0, active_courses - 1)
+                        unfinished_courses = max(0, unfinished_courses - 1)
+                    raise
+                futures[future] = ck
+            if not futures:
+                break
+            completed, _ = wait(futures, timeout=.1, return_when=FIRST_COMPLETED)
+            for future in completed:
+                futures.pop(future)
+                statuses.update(future.result())
     return statuses
 
 
-def _run_chapters(channel, tasks, process, config, result_enum, verify):
-    """有解锁顺序的课程逐章推进，其余章节可并发处理。"""
+def _run_chapters(channel, tasks, process, get_common, result_enum, verify, try_acquire, release_slot):
+    """有解锁顺序的课程逐章推进，其余章节可动态并发处理。"""
     statuses = {}
     if 'serial_course' in tasks[0]:
         following = iter(tasks)
         task = next(following)
         while task is not None:
-            status = _run_task(channel, task, process, config, result_enum, verify, 0)
+            status = _run_task(channel, task, process, get_common, result_enum, verify, 0)
             statuses[task['id']] = status
             next_task = next(following, None)
             if next_task and status in ('pending', 'failed', 'skipped'):
@@ -259,23 +333,36 @@ def _run_chapters(channel, tasks, process, config, result_enum, verify):
             task = next_task
         return statuses
 
+    def run_chapter_slot(task, attempt):
+        try:
+            return _run_task(channel, task, process, get_common, result_enum, verify, attempt)
+        finally:
+            release_slot()
+
     pending = tasks
     for attempt in range(5):
         checkpoint(channel)
         retry = []
         ready = iter(pending)
-        with ThreadPoolExecutor(max_workers=config["jobs"]) as executor:
+        buffered = next(ready, None)
+        with ThreadPoolExecutor(max_workers=MAX_CHAPTERS) as executor:
             futures = {}
             while True:
                 checkpoint(channel)
-                while len(futures) < config["jobs"]:
-                    task = next(ready, None)
-                    if task is None:
-                        break
-                    future = executor.submit(_run_task, channel, task, process, config, result_enum, verify, attempt)
+                while buffered is not None and try_acquire(len(futures)):
+                    task = buffered
+                    buffered = next(ready, None)
+                    try:
+                        future = executor.submit(run_chapter_slot, task, attempt)
+                    except Exception:
+                        release_slot()
+                        raise
                     futures[future] = task
                 if not futures:
-                    break
+                    if buffered is None:
+                        break
+                    controlled_wait(channel, .05)
+                    continue
                 completed, _ = wait(futures, timeout=.1, return_when=FIRST_COMPLETED)
                 for future in completed:
                     task = futures.pop(future)
@@ -286,7 +373,7 @@ def _run_chapters(channel, tasks, process, config, result_enum, verify):
         if not retry:
             break
         channel.send("log", message=f"等待重试 {len(retry)} 个章节（第 {attempt + 2}/5 轮）。", level="WARNING")
-        controlled_wait(channel, config["retry_interval"])
+        controlled_wait(channel, get_common()["retry_interval"])
         pending = retry
     return statuses
 
@@ -310,7 +397,7 @@ def _hold_chapters(channel, task, next_task, following, statuses):
     return next_task
 
 
-def _run_task(channel, task, process, config, result_enum, verify, attempt):
+def _run_task(channel, task, process, get_common, result_enum, verify, attempt):
     _log_context.course = task.get('course', '')
     ordered = 'serial_course' in task
     while True:
@@ -321,7 +408,7 @@ def _run_task(channel, task, process, config, result_enum, verify, attempt):
         except Exception as exc:
             channel.send("log", message=f"{task['title']}：{type(exc).__name__}: {exc}", level="ERROR")
             result = result_enum.ERROR
-        status = _task_status(result, task, attempt, channel, config, result_enum)
+        status = _task_status(result, task, attempt, channel, get_common(), result_enum)
         if status == 'pending' and task.get('quiz_issue'):
             channel.send('task', id=task['id'], status=status, quiz_issue=task['quiz_issue'])
         else:
@@ -332,7 +419,7 @@ def _run_task(channel, task, process, config, result_enum, verify, attempt):
             break
         # 逐章解锁时只重试当前章节，不等其他课程跑完，也不消耗下一章的轮次。
         attempt += 1
-        controlled_wait(channel, config['retry_interval'])
+        controlled_wait(channel, get_common()['retry_interval'])
 
     return _verify_result(channel, task, status, verify)
 
@@ -417,8 +504,10 @@ def real(channel, command):
         raise ValueError('只读核验仅使用已读取课程的 Cookie 会话，请先重新读课。')
     if verifying:
         channel.send('verification_progress', phase='session', message='正在校验账号会话…', completed=0, total=0, reads=0, failures=0, elapsed_ms=0)
+    runtime_config = getattr(channel, 'runtime_config', None) or RuntimeConfig(command["config"])
     cx = core.create_client(command["config"], channel,
-                            courses_only=command["action"] in ('courses', 'verify', 'course_progress'))
+                            courses_only=command["action"] in ('courses', 'verify', 'course_progress'),
+                            runtime_config=runtime_config if command["action"] == "run" else None)
     checkpoint(channel)
     login = cx.login(login_with_cookies=common["use_cookies"])
     if not login.get("status"):
@@ -677,12 +766,13 @@ def real(channel, command):
             options['allowed_work_ids'] = task['retry_work_ids']
         elif task.get('resume_jobs') is not None:
             options['allowed_jobs'] = task['resume_jobs']
-        result = core.process_chapter(cx, task["course_data"], task["point"], common["speed"], task['id'], **options)
+        ck = course_key(task["course_data"])
+        result = core.process_chapter(cx, task["course_data"], task["point"], runtime_config.speed_for(ck), task['id'], **options)
         task['quiz_issue'] = getattr(getattr(cx, 'desktop_media_context', None), 'quiz_issue', None)
         return result
 
     statuses = run_tasks(channel, [t for t in tasks if t['id'] not in cached_ids],
-                         run_chapter, common, core.ChapterResult, verify=verify_task)
+                         run_chapter, runtime_config, core.ChapterResult, verify=verify_task)
     statuses.update({task_id: 'success' for task_id in cached_ids})
     # Retain the final read for media whose platform confirmation arrives late.
     for course in chosen:
@@ -710,24 +800,30 @@ def real(channel, command):
                     remember_result(task, True)
                 statuses[task["id"]] = status
                 channel.send("task", id=task["id"], status=status)
-    if common["add_learning_count"] and resume_scope is None and retry_scope is None:
+    learning_count_courses = [
+        (course, runtime_config.common_for(course_key(course)))
+        for course in selected_courses
+        if runtime_config.common_for(course_key(course)).get("add_learning_count")
+    ]
+    if learning_count_courses and resume_scope is None and retry_scope is None:
         # Appending learning counts walks every chapter of the course, which
         # would touch confirmed and new chapters outside the stopped scope.
         channel.send("log", message="开始执行章节学习次数追加。", level="INFO")
-        for course in selected_courses:
+        for course, course_common in learning_count_courses:
             if any(statuses[t['id']] == 'blocked' for t in tasks_by_course[course_key(course)]):
                 channel.send('log', level='INFO', message=f"「{course['title']}」有章节等待前章完成，本轮不追加学习次数。")
                 continue
-            core.increase_learning_count_for_course(cx, course, common)
-    elif common["add_learning_count"] and retry_scope is not None:
+            core.increase_learning_count_for_course(cx, course, course_common)
+    elif learning_count_courses and retry_scope is not None:
         channel.send('log', level='INFO', message='定向重试不执行整课学习次数追加。')
-    elif common["add_learning_count"]:
+    elif learning_count_courses:
         channel.send('log', level='WARNING', message='续跑不执行整课学习次数追加；如需追加请手动新开一轮。')
     counts = {s: list(statuses.values()).count(s) for s in ("success", "failed", "skipped", "pending", "blocked")}
     checkpoint(channel)
-    if notification_config.get("provider"):
+    latest_notification = runtime_config.effective_global().get("notification", {})
+    if latest_notification.get("provider"):
         notification = core.Notification()
-        notification.config_set(notification_config)
+        notification.config_set(latest_notification)
         notification = notification.get_notification_from_config()
         notification.init_notification()
         try:
@@ -747,7 +843,33 @@ def main() -> int:
     command = json.loads(input_stream.readline())
     channel = Channel(output, input_stream, Redactor(command.get("config", {})))
     channel.run_id = str(command.get("run_id") or channel.run_id)
-    channel.enable_control()
+    if command.get("action") == "run" and isinstance(command.get("config"), dict):
+        runtime_config = RuntimeConfig(command["config"])
+        channel.runtime_config = runtime_config
+
+        def on_config_update(new_config):
+            if not isinstance(new_config, dict):
+                return
+            changed = runtime_config.update_global(new_config)
+            channel.set_redactor(channel.redactor.merged(runtime_config.effective_global()))
+            ai_usage = vars(channel).get('ai_usage')
+            if ai_usage is not None and isinstance(new_config.get('ai'), dict):
+                ai_usage.update_limits(new_config['ai'].get('request_limit', '0'),
+                                       new_config['ai'].get('token_warning', '0'))
+            if changed:
+                preview = '、'.join(changed[:5]) + (' 等' if len(changed) > 5 else '')
+                channel.send('log', level='INFO', message=f'运行配置已实时更新：{preview}。')
+
+        def on_course_override(course_id, clazz_id, overrides):
+            count = runtime_config.set_course_override(course_id, clazz_id, overrides)
+            if count:
+                channel.send('log', level='INFO', message=f'课程 {course_id}/{clazz_id} 已应用 {count} 项本次临时运行配置。')
+            else:
+                channel.send('log', level='INFO', message=f'课程 {course_id}/{clazz_id} 临时运行配置已恢复跟随全局。')
+
+        channel.enable_control(on_config_update=on_config_update, on_course_override=on_course_override)
+    else:
+        channel.enable_control()
     try:
         path = Path(command["data_dir"]).resolve()
         path.mkdir(parents=True, exist_ok=True)

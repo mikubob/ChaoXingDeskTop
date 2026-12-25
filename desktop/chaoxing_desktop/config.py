@@ -299,15 +299,20 @@ def select_courses(courses: list[dict], keys: list[list[str]]) -> list[dict]:
 
 
 class Redactor:
-    def __init__(self, config: dict):
-        secrets = {str(v) for section in config.values() if isinstance(section, dict)
-                   for k, v in section.items() if is_secret(k) and v}
+    def __init__(self, config: dict, *, extra_secrets=()):
+        secrets = set(extra_secrets)
+        secrets.update(str(v) for section in config.values() if isinstance(section, dict)
+                       for k, v in section.items() if is_secret(k) and v)
         for section in config.values():
             if isinstance(section, dict):
                 for key, value in section.items():
                     if key.lower() == "tokens" or key.lower().endswith("_tokens"):
                         secrets.update(x.strip() for x in str(value or "").split(",") if x.strip())
         self.secrets = sorted(secrets, key=len, reverse=True)
+
+    def merged(self, config: dict) -> "Redactor":
+        """合并新旧凭据，避免运行中轮换密钥后遗漏在途日志脱敏。"""
+        return Redactor(config, extra_secrets=self.secrets)
 
     def __call__(self, text: str) -> str:
         for secret in self.secrets:

@@ -13,6 +13,7 @@ public sealed class RecordRow : INotifyPropertyChanged
     public string Title { get; private set; }
     public string Subtitle { get; private set; }
     public string Status { get; private set; }
+    public string ToolTip { get; private set; }
     public bool Selected { get; private set; }
     public bool RetrySelectable { get; private set; }
     public Visibility RetrySelectableVisibility => RetrySelectable ? Visibility.Visible : Visibility.Collapsed;
@@ -42,6 +43,7 @@ public sealed class RecordRow : INotifyPropertyChanged
         if (Title != next.Title) { Title = next.Title; Changed(nameof(Title)); Changed(nameof(RetryAutomationName)); }
         if (Subtitle != next.Subtitle) { Subtitle = next.Subtitle; Changed(nameof(Subtitle)); }
         if (Status != next.Status) { Status = next.Status; Changed(nameof(Status)); }
+        if (ToolTip != next.ToolTip) { ToolTip = next.ToolTip; Changed(nameof(ToolTip)); }
         if (RetrySelectable != next.RetrySelectable)
         {
             RetrySelectable = next.RetrySelectable;
@@ -83,11 +85,23 @@ public sealed class RecordRow : INotifyPropertyChanged
         var progress = data[course || taskCourse ? "progress" : "media"];
         ProgressVisibility = progress?[course || taskCourse ? "total" : "duration"] != null ? Visibility.Visible : Visibility.Collapsed;
         Progress = course || taskCourse ? 100.0 * J.I(progress, "completed") / Math.Max(1, J.I(progress, "total")) : J.I(progress, "percent");
+        ToolTip = Title;
         if (taskCourse)
         {
             Status = J.S(data, "statusText");
             Subtitle = progress == null ? J.S(data, "subtitle") :
                 $"已处理 {J.I(progress, "completed")}/{J.I(progress, "total")} · 已确认 {J.I(data, "confirmed")}";
+            int overrides = J.I(data, "overrideCount");
+            string overrideSummary = J.S(data, "overrideSummary");
+            if (overrides > 0)
+            {
+                Subtitle += $" · 临时配置 {overrides} 项";
+                ToolTip = $"{Title}\n本次临时配置：{overrideSummary}\n右键可修改或恢复跟随全局";
+            }
+            else if (J.S(data, "id") != "all")
+            {
+                ToolTip = $"{Title}\n右键可临时修改本课本次运行配置";
+            }
             if (J.S(data, "status") == "running")
             {
                 int pending = J.I(data, "pending"), failed = J.I(data, "failed");

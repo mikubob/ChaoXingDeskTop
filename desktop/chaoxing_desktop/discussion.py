@@ -1,4 +1,5 @@
 """Discussion generation and durable, conservative publication orchestration."""
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -18,7 +19,7 @@ class DiscussionGenerator:
         self.router = router
         self.control = control_of(router)
 
-    def generate(self, title, body, level, identity, *, minimum=0, maximum=1000, has_images=False):
+    def generate(self, title, body, level, identity, *, minimum=0, maximum=1000, has_images=False, router_config=None):
         if level == 'fixed_good':
             return '好'
         if level not in TARGETS:
@@ -31,9 +32,13 @@ class DiscussionGenerator:
         if minimum > maximum:
             raise ValueError('平台字数要求超过本地正文上限，保留待处理。')
         router = self.router
-        # Reuse AnswerRouter's existing lock: check_connection, feedback,
-        # last_metrics, throttling and per-topic budgets cannot cross requests.
-        with router.lock:
+        # 严格保持 work_lock -> router.lock 加锁顺序，避免跨课测验与讨论并发改写共享路由。
+        work_lock = getattr(router, 'work_lock', None) or nullcontext()
+        with work_lock, router.lock:
+            if router_config is not None and hasattr(router, 'apply_effective_config'):
+                cfg_obj = router_config() if callable(router_config) else router_config
+                if cfg_obj is not None:
+                    router.apply_effective_config(cfg_obj)
             checkpoint(self)
             if not router.ai:
                 raise ValueError('请启用并配置 AI 服务，或选择固定回复好。')
@@ -93,15 +98,22 @@ class DiscussionOutcome:
 
 
 class DiscussionRunner:
-    def __init__(self, config, channel, router, adapter, root):
+    def __init__(self, config, channel, router, adapter, root, *, runtime_config=None):
         self.config, self.channel, self.adapter = config, channel, adapter
+        self.runtime_config = runtime_config
         self.control = control_of(channel)
         self.generator = DiscussionGenerator(router)
         self.store = DiscussionStore(root)
 
+    def _effective(self, course):
+        if self.runtime_config is not None and 'courseId' in course and 'clazzId' in course:
+            return self.runtime_config.effective_for((str(course['courseId']), str(course['clazzId'])))
+        return self.config
+
     def process(self, course, job, info, task_id='', chapter=''):
         started = time.monotonic()
-        cfg = self.config.get('discussion', {})
+        effective = self._effective(course)
+        cfg = effective.get('discussion', {})
         level = cfg.get('reply_level', 'medium')
         event_id = hashlib.sha256(json.dumps([task_id, course.get('courseId'), course.get('clazzId'),
                                               job.get('mid', ''), info.get('cardid', job.get('cardid', ''))]).encode()).hexdigest()
@@ -177,7 +189,8 @@ class DiscussionRunner:
                     emit('generating', '本地固定回复。' if level == 'fixed_good' else '正在请求已配置 AI 服务。')
                     content = self.generator.generate(topic.title, topic.body, level, identity,
                                                       minimum=topic.minimum, maximum=topic.maximum,
-                                                      has_images=topic.has_images)
+                                                      has_images=topic.has_images,
+                                                      router_config=(lambda: self._effective(course)) if self.runtime_config is not None else None)
                 if not content or len(content) > min(1000, topic.maximum) or len(content) < topic.minimum:
                     # fixed_good is never padded or silently switched to AI.
                     return emit('pending', '正文不满足平台已明确提供的长度限制，原文未更改。',
@@ -185,7 +198,8 @@ class DiscussionRunner:
                 self.store.save(key, state='draft', digest=digest, level=level, content=content)
                 emit('draft', '本地草稿已保存。', content=content, source='fixed' if level == 'fixed_good' else 'ai')
                 checkpoint(self)
-                if cfg.get('auto_submit', 'false') != 'true':
+                latest_cfg = self._effective(course).get('discussion', {})
+                if latest_cfg.get('enabled', 'false') != 'true' or latest_cfg.get('auto_submit', 'false') != 'true':
                     return DiscussionOutcome('draft')
                 if not topic.can_publish:
                     return emit('draft', '草稿已保存；当前页面没有通过核实的顶层回复合同，未发布。')

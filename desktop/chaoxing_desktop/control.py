@@ -22,8 +22,10 @@ class ResumeFailed(BaseException):
 
 
 class RunControl:
-    def __init__(self, send):
+    def __init__(self, send, *, on_config_update=None, on_course_override=None):
         self.send = send
+        self.on_config_update = on_config_update
+        self.on_course_override = on_course_override
         self.cancelled = threading.Event()
         self.condition = threading.Condition()
         self.paused = False
@@ -38,6 +40,28 @@ class RunControl:
 
     def command(self, value):
         kind = value.get('command')
+        if kind == 'update_config':
+            if callable(self.on_config_update):
+                try:
+                    self.on_config_update(value.get('config'))
+                except Exception as exc:
+                    self.send('log', level='WARNING', message=f'运行配置热更新失败：{exc}')
+            with self.condition:
+                self.condition.notify_all()
+            return
+        if kind == 'set_course_override':
+            if callable(self.on_course_override):
+                try:
+                    self.on_course_override(
+                        str(value.get('courseId', '')),
+                        str(value.get('clazzId', '')),
+                        value.get('overrides'),
+                    )
+                except Exception as exc:
+                    self.send('log', level='WARNING', message=f'单课临时配置更新失败：{exc}')
+            with self.condition:
+                self.condition.notify_all()
+            return
         with self.condition:
             if kind == 'cancel' or value.get('cancel'):
                 self.cancelled.set()

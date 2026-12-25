@@ -19,6 +19,9 @@ public sealed partial class MainWindow : Window
     private readonly List<FrameworkElement> pages = new();
     private readonly List<Action> refreshers = new();
     private readonly List<Control> idleControls = new();
+    private readonly List<Control> runEditableControls = new();
+    private readonly List<(Control Control, string Section, string Key)> hotControls = new();
+    private readonly HashSet<string> hotEditableFields = new();
     private readonly Dictionary<string, Control> fields = new();
     private readonly HashSet<string> correctingFields = new();
     private readonly Dictionary<string, Action> finishCorrections = new();
@@ -42,6 +45,8 @@ public sealed partial class MainWindow : Window
     private bool releaseCheckStarted;
     private JsonNode? Summary => backend.State["summary"];
     private bool Busy => J.B(Summary, "busy");
+    private bool RunActive => J.B(Summary, "runActive");
+    private bool CanEditField(string section, string key) => !Busy || (RunActive && hotEditableFields.Contains(section + "." + key));
     private string Value(string section, string key) => J.S(backend.State["values"]?[section], key);
     private static readonly string[] Titles = ["课程与账号", "学习设置", "题库与 AI", "高级设置", "任务与日志"];
 
@@ -95,8 +100,8 @@ public sealed partial class MainWindow : Window
     }
     private void Error(string message) { if (closing) return; Notice.Message = message; Notice.Severity = InfoBarSeverity.Error; Notice.IsOpen = true; }
     private static TextBlock Text(string text, double size = 13, bool muted = false) => new() { Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap, Foreground = (Brush)Application.Current.Resources[muted ? "MutedBrush" : "InkBrush"] };
-    private static StackPanel Column(params UIElement[] children) { var panel = new StackPanel { Spacing = 12, ChildrenTransitions = LayoutTransitions() }; foreach (var child in children) panel.Children.Add(child); return panel; }
-    private static StackPanel Row(params UIElement[] children) { var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, ChildrenTransitions = LayoutTransitions() }; foreach (var child in children) panel.Children.Add(child); return panel; }
+    private static StackPanel Column(params UIElement[] children) { var panel = new StackPanel { Spacing = 12 }; foreach (var child in children) panel.Children.Add(child); return panel; }
+    private static StackPanel Row(params UIElement[] children) { var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 }; foreach (var child in children) panel.Children.Add(child); return panel; }
     private static ScrollViewer Scroll(UIElement content) => new() { Content = content, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private static Border Card(UIElement content) => new() { Background = ThemeBrush("SurfaceBrush"), BorderBrush = ThemeBrush("BorderBrush"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(20), Child = content };
     private Button Button(string title, Func<Task> action, bool idle = false, string? color = null)
@@ -136,6 +141,9 @@ public sealed partial class MainWindow : Window
         var type = J.S(message, "type");
         if (type == "ready")
         {
+            hotEditableFields.Clear();
+            foreach (var item in J.A(backend.State["hotEditableFields"]))
+                hotEditableFields.Add(item.ToString());
             Title = "超星学习工作台 · " + J.S(backend.State, "version");
             VersionButton.Content = "v" + J.S(backend.State, "version") + " · 版本与校验";
         }
@@ -164,11 +172,11 @@ public sealed partial class MainWindow : Window
         Navigate(Navigation, null!);
     }
 
-    private async Task CaptureCourseCheck(string destination, string filename)
+    private async Task CaptureCourseCheck(string destination, string filename, UIElement? target = null)
     {
-        // 只截取隔离演示窗口的内容，不包含桌面或其他应用。
+        // 只截取隔离演示窗口或弹窗的内容，不包含桌面或其他应用。
         var image = new Microsoft.UI.Xaml.Media.Imaging.RenderTargetBitmap();
-        await image.RenderAsync(Root);
+        await image.RenderAsync(target ?? Root);
         var pixels = await image.GetPixelsAsync();
         Directory.CreateDirectory(destination);
         using var file = File.Create(Path.Combine(destination, filename));
@@ -215,8 +223,30 @@ public sealed partial class MainWindow : Window
             await WaitFor(() => Navigation.SelectedIndex == 4 && resultTabs?.SelectedIndex == 0 &&
                 coursePane.Visibility == Visibility.Visible && taskCourses.ActualWidth > 0 &&
                 taskCourses.ContainerFromIndex(1) is ListViewItem { ActualHeight: > 0 });
+            if (!RunActive || !fields["common.speed"].IsEnabled || fields["common.ignore_completion_cache"].IsEnabled)
+                throw new InvalidOperationException("任务运行中的可热改/锁定配置控件状态不符。");
+            await backend.Call("setValue", ["common", "speed", "1.5"]);
+            await backend.Call("setCourseOverride", ["demo-101", "01", new JsonObject
+            {
+                ["common"] = new JsonObject { ["speed"] = "2", ["jobs"] = "2" },
+            }]);
+            await WaitFor(() => taskCourses.Items.OfType<RecordRow>()
+                .Any(r => J.S(r.Data, "courseId") == "demo-101" && r.Subtitle.Contains("临时配置 2 项")));
             await Task.Delay(350);
             await CaptureCourseCheck(destination, "task-courses.png");
+            var dialogTask = ShowCourseOverrideDialog("demo-101", "01", "Python 程序设计 · 演示");
+            await WaitFor(() => currentDialog != null);
+            await Task.Delay(350);
+            var dialogGrid = currentDialog!.Content as Grid;
+            var dialogScroll = dialogGrid?.Children[0] as ScrollViewer;
+            if (dialogScroll == null || dialogScroll.ActualWidth < 400 || dialogScroll.ScrollableHeight <= 100)
+                throw new InvalidOperationException("单课临时配置弹窗未启用可滚动视图。");
+            dialogScroll.ChangeView(null, 180, null, disableAnimation: true);
+            await Task.Delay(100);
+            if (dialogScroll.VerticalOffset < 100)
+                throw new InvalidOperationException("单课临时配置弹窗滚动未生效。");
+            currentDialog?.Hide();
+            await dialogTask;
             taskCourses.SelectedIndex = 2;
             await WaitFor(() => resultLists["tasks"].Items.Count == 3);
             if (resultLists["tasks"].Items.OfType<RecordRow>().Any(row => J.S(row.Data, "courseId") != "demo-102"))
@@ -227,6 +257,8 @@ public sealed partial class MainWindow : Window
             await CaptureCourseCheck(destination, "task-course-selected.png");
             taskCourses.SelectedIndex = 0;
             await WaitFor(() => !Busy && resultLists["tasks"].Items.Count == demoTasks && J.I(Summary, "progress") == 100);
+            if (taskCourses.Items.OfType<RecordRow>().Any(r => r.Subtitle.Contains("临时配置")))
+                throw new InvalidOperationException("任务结束后未清空单课临时运行配置标记。");
             var taskRows = resultLists["tasks"].Items.OfType<RecordRow>().ToArray();
             if (!taskRows.Any(row => row.Subtitle.Contains("视频 · 2:00 / 2:00")) ||
                 !taskRows.Any(row => row.Subtitle.Contains("音频 · 1:15 / 1:15")))
@@ -277,12 +309,15 @@ public sealed partial class MainWindow : Window
             PauseButton.Content = J.B(Summary, "paused") ? "恢复" : "暂停后续";
             StopButton.Content = J.B(Summary, "stopping") ? "停止中…" : "停止任务";
             PauseButton.IsEnabled = StopButton.IsEnabled = !J.B(Summary, "stopping");
-            SaveButton.IsEnabled = !Busy;
+            SaveButton.IsEnabled = !Busy || RunActive;
             foreach (var control in idleControls) control.IsEnabled = !Busy;
+            foreach (var control in runEditableControls) control.IsEnabled = !Busy || RunActive;
+            foreach (var (control, section, key) in hotControls) control.IsEnabled = CanEditField(section, key);
             foreach (var refresh in refreshers) refresh();
             if (update.ContainsKey("courses")) RefreshCourses();
             foreach (var pair in resultLists)
-                if (update.ContainsKey(pair.Key)) RefreshRecords(pair.Key, pair.Value);
+                if (update.ContainsKey(pair.Key) || (pair.Key == "tasks" && (update.ContainsKey("taskCourses") || update.ContainsKey("values"))))
+                    RefreshRecords(pair.Key, pair.Value);
             if (update.ContainsKey("logs")) SyncLogs();
             if (update.ContainsKey("input")) RefreshInput();
             RefreshCourseNavigation();
