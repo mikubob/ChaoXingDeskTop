@@ -23,7 +23,7 @@ RETIRED_SOURCE_ARCHIVE = 'Source/ChaoxingDesktop-0.4.2-source.zip'
 def retired_runtime_files():
     """Exact old payload names; never interpret user paths or wildcards."""
     paths = [Path(f'Source/ChaoxingDesktop-{version}-source.zip')
-             for version in ('0.5.0', '0.6.0', '0.6.1', '0.6.2', '0.6.3', '0.6.4', '0.6.5', '0.6.6', '0.6.7', '0.7.0')]
+             for version in ('0.5.0', '0.6.0', '0.6.1', '0.6.2', '0.6.3', '0.6.4', '0.6.5', '0.6.6', '0.6.7', '0.7.0', '0.7.1')]
     # 0.6.7 随附的 .NET 诊断库带有构建号，新运行时不会原地覆盖它。
     paths.append(Path('mscordaccore_amd64_amd64_8.0.3326.52219.dll'))
     for name in RETIRED_LISTS:

@@ -2,7 +2,7 @@
 
 面向 Windows 的超星课程学习工作台，用一个桌面窗口管理账号、课程、章节任务、题库与 AI 服务，以及逐题结果和日志。
 
-**版本：0.7.1** · **Windows 10 / 11 x64** · **WinUI 3 + Python 后台** · **GPL-3.0**
+**版本：0.7.2** · **Windows 10 / 11 x64** · **WinUI 3 + Python 后台** · **GPL-3.0**
 
 桌面界面采用原生 **WinUI 3（C# / Windows App SDK）**，提供五页侧栏、账号面板、课程列表、设置分组和任务／日志区。`desktop/run.py` 启动界面，账号、配置、凭据保护和任务协议继续由 Python 后台处理。
 
@@ -12,7 +12,7 @@
 
 ## 下载与安装
 
-[0.7.1 正式版（v0.7.1-rebuild）](https://github.com/mikubob/ChaoXingDeskTop/releases/tag/v0.7.1-rebuild) 提供 Windows x64 安装包、源码 ZIP 和 SHA-256 校验清单。[GitHub 发行历史](https://github.com/mikubob/ChaoXingDeskTop/releases)
+[0.7.2 正式版（v0.7.2）](https://github.com/mikubob/ChaoXingDeskTop/releases/tag/v0.7.2) 提供 Windows x64 安装包、源码 ZIP 和 SHA-256 校验清单。[GitHub 发行历史](https://github.com/mikubob/ChaoXingDeskTop/releases)
 
 下载并运行安装包，按提示完成安装后，从桌面或开始菜单打开「超星桌面版」。首次使用可以直接选择「离线演示」，体验界面和任务流程。
 
